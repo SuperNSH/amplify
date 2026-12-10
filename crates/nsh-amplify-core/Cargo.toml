@@ -1,0 +1,21 @@
+[package]
+name = "nsh-amplify-core"
+description = "AWS Amplify Core for Native Shell: amplify_outputs.json v1.x parser, SigV4 signer, EventBus, PureHost/NativeHost, and transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["nshm", "nsh", "aws", "amplify", "sigv4"]
+include = ["/Cargo.toml", "/src/**"]
+
+[dependencies]
+nsh-core = { workspace = true }
+serde_json = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

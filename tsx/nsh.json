@@ -1,0 +1,13 @@
+{
+  "name": "nsh-amplify",
+  "version": "0.1.0",
+  "nsh": ">=0.9.0",
+  "exports": {
+    "nsh-amplify": "index.ts",
+    "nsh-amplify/core": "core/index.ts",
+    "nsh-amplify/auth": "auth/index.ts",
+    "nsh-amplify/data": "data/index.ts",
+    "nsh-amplify/events": "events/index.ts",
+    "nsh-amplify/storage": "storage/index.ts"
+  }
+}

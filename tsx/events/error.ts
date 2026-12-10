@@ -1,0 +1,16 @@
+export const EVENTS_CODES = {
+  unauthorized: "events/unauthorized",
+  httpError: "events/http-error",
+  missingCredentials: "events/missing-credentials",
+  invalidAuthMode: "events/invalid-auth-mode",
+  invalidEndpoint: "events/invalid-endpoint",
+  invalidChannel: "events/invalid-channel",
+  invalidId: "events/invalid-id",
+  invalidBatch: "events/invalid-batch",
+  timeout: "events/timeout",
+  connectionFailed: "events/connection-failed",
+  connectionLost: "events/connection-lost",
+  connectionClosed: "events/connection-closed",
+  subscribeFailed: "events/subscribe-failed",
+  publishFailed: "events/publish-failed",
+} as const;

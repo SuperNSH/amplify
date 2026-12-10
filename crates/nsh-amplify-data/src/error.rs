@@ -1,0 +1,11 @@
+pub const UNAUTHORIZED: &str = "data/unauthorized";
+pub const GRAPHQL_ERROR: &str = "data/graphql-error";
+pub const HTTP_ERROR: &str = "data/http-error";
+pub const MISSING_CREDENTIALS: &str = "data/missing-credentials";
+pub const INVALID_AUTH_MODE: &str = "data/invalid-auth-mode";
+pub const INVALID_ENDPOINT: &str = "data/invalid-endpoint";
+pub const TIMEOUT: &str = "data/timeout";
+pub const CONNECTION_FAILED: &str = "data/connection-failed";
+pub const CONNECTION_LOST: &str = "data/connection-lost";
+pub const CONNECTION_CLOSED: &str = "data/connection-closed";
+pub const SUBSCRIPTION_FAILED: &str = "data/subscription-failed";

@@ -1,0 +1,135 @@
+{
+  "version": "1.5",
+  "auth": {
+    "aws_region": "us-east-1",
+    "user_pool_id": "us-east-1_EXAMPLE01",
+    "user_pool_client_id": "exampleclientid000000000000",
+    "identity_pool_id": "us-east-1:00000000-0000-4000-8000-000000000000",
+    "mfa_methods": [],
+    "mfa_configuration": "NONE",
+    "standard_required_attributes": [
+      "email"
+    ],
+    "username_attributes": [
+      "email"
+    ],
+    "user_verification_types": [
+      "email"
+    ],
+    "groups": [
+      {
+        "admin": {
+          "precedence": 0
+        }
+      }
+    ],
+    "password_policy": {
+      "min_length": 8,
+      "require_lowercase": true,
+      "require_numbers": true,
+      "require_symbols": true,
+      "require_uppercase": true
+    },
+    "unauthenticated_identities_enabled": true
+  },
+  "data": {
+    "url": "https://example00000000000000000.appsync-api.us-east-1.amazonaws.com/graphql",
+    "aws_region": "us-east-1",
+    "default_authorization_type": "AMAZON_COGNITO_USER_POOLS",
+    "authorization_types": [
+      "AWS_IAM",
+      "API_KEY"
+    ],
+    "api_key": "da2-exampleexampleexample000",
+    "model_introspection": {
+      "version": 1,
+      "models": {},
+      "enums": {},
+      "nonModels": {}
+    }
+  },
+  "storage": {
+    "aws_region": "us-east-1",
+    "bucket_name": "amplify-demo-media-bucket-0001",
+    "buckets": [
+      {
+        "name": "media",
+        "bucket_name": "amplify-demo-media-bucket-0001",
+        "aws_region": "us-east-1",
+        "paths": {
+          "public/*": {
+            "guest": [
+              "get",
+              "list"
+            ],
+            "authenticated": [
+              "get",
+              "list",
+              "write",
+              "delete"
+            ]
+          },
+          "protected/{entity_id}/*": {
+            "authenticated": [
+              "get",
+              "list"
+            ],
+            "entityidentity": [
+              "get",
+              "list",
+              "write",
+              "delete"
+            ]
+          },
+          "private/{entity_id}/*": {
+            "entityidentity": [
+              "get",
+              "list",
+              "write",
+              "delete"
+            ]
+          },
+          "admin/*": {
+            "authenticated": [
+              "get",
+              "list"
+            ],
+            "groupsadmin": [
+              "get",
+              "list",
+              "write",
+              "delete"
+            ]
+          },
+          "admin/reports/*": {
+            "groupsadmin": [
+              "get",
+              "list"
+            ]
+          }
+        }
+      },
+      {
+        "name": "archive",
+        "bucket_name": "amplify-demo-archive-bucket-0002",
+        "aws_region": "eu-west-1",
+        "paths": {
+          "logs/*": {
+            "authenticated": [
+              "get",
+              "list"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "custom": {
+    "events": {
+      "url": "https://example00000000000000000.appsync-api.us-east-1.amazonaws.com/event",
+      "aws_region": "us-east-1",
+      "default_authorization_type": "API_KEY",
+      "api_key": "da2-exampleexampleexample000"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+pub const UNAUTHORIZED: &str = "events/unauthorized";
+pub const HTTP_ERROR: &str = "events/http-error";
+pub const MISSING_CREDENTIALS: &str = "events/missing-credentials";
+pub const INVALID_AUTH_MODE: &str = "events/invalid-auth-mode";
+pub const INVALID_ENDPOINT: &str = "events/invalid-endpoint";
+pub const INVALID_CHANNEL: &str = "events/invalid-channel";
+pub const INVALID_ID: &str = "events/invalid-id";
+pub const INVALID_BATCH: &str = "events/invalid-batch";
+pub const TIMEOUT: &str = "events/timeout";
+pub const CONNECTION_FAILED: &str = "events/connection-failed";
+pub const CONNECTION_LOST: &str = "events/connection-lost";
+pub const CONNECTION_CLOSED: &str = "events/connection-closed";
+pub const SUBSCRIBE_FAILED: &str = "events/subscribe-failed";
+pub const PUBLISH_FAILED: &str = "events/publish-failed";

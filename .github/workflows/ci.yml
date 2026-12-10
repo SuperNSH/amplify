@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  rust:
+    name: rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          components: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --no-fail-fast
+
+  wasm:
+    name: wasm32-unknown-unknown
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - run: cargo check --workspace --target wasm32-unknown-unknown
+      - name: No wasm-bindgen or js-sys in the wasm32 graph
+        run: |
+          # nsh-js loads the module itself; either crate would pull in a second JS glue layer.
+          cargo tree -e features --target wasm32-unknown-unknown > "$RUNNER_TEMP/wasm-tree.txt"
+          if grep -nE 'wasm-bindgen|js-sys' "$RUNNER_TEMP/wasm-tree.txt"; then
+            echo "::error::wasm-bindgen or js-sys is in the wasm32-unknown-unknown dependency graph"
+            exit 1
+          fi
+
+  guards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+      - name: No banned crates in any target's graph
+        run: |
+          cargo tree --target all --prefix none > "$RUNNER_TEMP/tree.txt"
+          if cut -d' ' -f1 "$RUNNER_TEMP/tree.txt" | sort -u \
+            | grep -xE 'aws-sdk-.*|reqwest|hyper|aws-lc-rs|ring|reqsign|sonic-rs|simd-json'; then
+            echo "::error::a banned crate is in the dependency graph (see AGENTS.md)"
+            exit 1
+          fi
+      - name: No wall-clock reads that panic on wasm32
+        run: |
+          if grep -rnE 'SystemTime::now\(|Timestamp::now\(|OffsetDateTime::now_utc\(' crates --include='*.rs'; then
+            echo "::error::read time from nsh_core::time::unix_ms() or take unix_ms as a parameter"
+            exit 1
+          fi
+      - name: NSH versions and export maps agree
+        run: |
+          # README, both nsh.json manifests and the nsh-* crates must name one NSH version.
+          root=$(jq -r .nsh nsh.json | sed 's/^>=//')
+          tsx=$(jq -r .nsh tsx/nsh.json | sed 's/^>=//')
+          readme=$(sed -nE 's/.*Needs NSH ([0-9][0-9.]*) or later.*/\1/p' README.md)
+          crates=$(sed -nE 's/^nsh-(core|engine|testing) = "([^"]+)".*/\2/p' Cargo.toml | sort -u)
+          echo "nsh.json=$root tsx/nsh.json=$tsx README=$readme Cargo.toml=$crates"
+          if [ -z "$root" ] || [ "$root" != "$tsx" ] || [ "$root" != "$readme" ] || [ "$root" != "$crates" ]; then
+            echo "::error::NSH version drift between nsh.json, tsx/nsh.json, README.md and Cargo.toml"
+            exit 1
+          fi
+          if ! diff <(jq -S '.exports | map_values(sub("^tsx/"; ""))' nsh.json) <(jq -S .exports tsx/nsh.json); then
+            echo "::error::nsh.json and tsx/nsh.json export different entry points"
+            exit 1
+          fi
+
+  tsx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Bun 1.4.5
+        run: npm install --global bun@1.4.5
+      - name: bun test
+        working-directory: tsx
+        run: bun test

@@ -1,0 +1,18 @@
+[package]
+name = "nsh-amplify-data"
+description = "AWS Amplify Data for Native Shell: AppSync GraphQL HTTPS client and Sans-I/O graphql-ws Real-Time subscription state machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["nshm", "aws", "amplify", "appsync", "graphql"]
+include = ["/Cargo.toml", "/src/**"]
+
+[dependencies]
+nsh-core = { workspace = true }
+nsh-amplify-core = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+url = { workspace = true }

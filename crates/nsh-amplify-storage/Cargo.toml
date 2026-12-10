@@ -1,0 +1,23 @@
+[package]
+name = "nsh-amplify-storage"
+description = "AWS Amplify Storage for Native Shell: Sans-I/O S3 via rusty-s3 0.12 with sign_with_time and Gen 2 paths"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["nshm", "aws", "amplify", "s3", "storage"]
+include = ["/Cargo.toml", "/src/**"]
+
+[dependencies]
+nsh-core = { workspace = true }
+nsh-amplify-core = { workspace = true }
+serde_json = { workspace = true }
+rusty-s3 = { workspace = true }
+# Only to build the Timestamp for sign_with_time; "js" would pull wasm-bindgen.
+jiff = { version = "1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+url = { workspace = true }
+tokio = { version = "1", features = ["rt", "macros"] }
