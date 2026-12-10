@@ -11,6 +11,10 @@ Hard rules for humans and coding agents in `SuperNSH/amplify`.
 - An operation resolves exactly once: success, a coded failure, or a cancel. It never hangs.
 - Never log tokens, passwords, secret keys, session tokens, API keys, or message bodies. Error messages name codes, not secrets.
 
+## Releasing
+
+Add a `## [X.Y.Z] - YYYY-MM-DD` entry at the top of `CHANGELOG.md` and push to `master` once CI is green. The Changelog Release workflow bumps the version, tags `vX.Y.Z`, creates the GitHub release and publishes the five crates to crates.io. Do not bump versions or push tags by hand: a crates.io version cannot be replaced. To finish a release that stopped halfway: `gh workflow run changelog-release.yml`, or `gh workflow run publish.yml -f tag=vX.Y.Z`.
+
 ## Amplify invariants
 
 - **Pure tier vs. Native tier**: The pure tier and native tier stay separate. A product that only exists natively fails via `PureHost` (`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` -> `core/unavailable`); it never fakes an answer.
