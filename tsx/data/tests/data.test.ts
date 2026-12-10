@@ -21,7 +21,7 @@ import {
   realtimeEndpoint,
   requestBody,
 } from "../index";
-import { installFakeSocket, lastSocket } from "./fake-socket";
+import { FakeSocket, installFakeSocket, lastSocket } from "./fake-socket";
 
 const GRAPHQL = "https://abc.appsync-api.us-east-1.amazonaws.com/graphql";
 const HOST = "abc.appsync-api.us-east-1.amazonaws.com";
@@ -143,6 +143,12 @@ describe("endpoint", () => {
     const endpoint = realtimeEndpoint(GRAPHQL);
     expect(endpoint.realtimeUrl).toBe("wss://abc.appsync-realtime-api.us-east-1.amazonaws.com/graphql");
     expect(endpoint.host).toBe(HOST);
+  });
+
+  test("China partition hosts map to the realtime host", () => {
+    expect(realtimeEndpoint("https://abc.appsync-api.cn-north-1.amazonaws.com.cn/graphql").realtimeUrl).toBe(
+      "wss://abc.appsync-realtime-api.cn-north-1.amazonaws.com.cn/graphql",
+    );
   });
 
   test("custom domains use the realtime path", () => {
@@ -304,6 +310,18 @@ describe("graphql-ws state machine", () => {
     expect(closes(all)).toBe(1);
     expect(events(all)).toMatchObject([
       { type: "failed", id: "2", error: { code: DATA_CODES.unauthorized } },
+      { type: "disconnected", error: { code: DATA_CODES.unauthorized } },
+    ]);
+  });
+
+  test("a connection_error that carries an id still fails every subscription", () => {
+    const conn = connection();
+    ready(conn, 300_000);
+    conn.subscribe("1", REQUEST, KEY, 0);
+    const actions = conn.received('{"type":"connection_error","id":"1","payload":{"errors":[{"errorType":"UnauthorizedException","message":"no"}]}}', 1);
+    expect(closes(actions)).toBe(1);
+    expect(events(actions)).toMatchObject([
+      { type: "failed", id: "1", error: { code: DATA_CODES.unauthorized } },
       { type: "disconnected", error: { code: DATA_CODES.unauthorized } },
     ]);
   });
@@ -492,6 +510,73 @@ describe("DataClient over the global WebSocket", () => {
     expect(b.log).toEqual([`error ${DATA_CODES.connectionLost}`]);
     data.subscribe(REQUEST, KEY, recorder().handlers);
     expect(lastSocket()).not.toBe(socket);
+    data.close();
+  });
+
+  test("ready runs once, when the server acknowledges the subscription", () => {
+    const data = client();
+    const log: string[] = [];
+    const subscription = data.subscribe(REQUEST, KEY, {
+      next: (payload) => log.push(`next ${JSON.stringify(payload)}`),
+      ready: () => log.push("ready"),
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.message({ type: "connection_ack" });
+    expect(log).toEqual([]);
+    socket.message({ type: "start_ack", id: subscription.id });
+    socket.message({ type: "start_ack", id: subscription.id });
+    socket.message({ type: "data", id: subscription.id, payload: { data: { n: 1 } } });
+    expect(log).toEqual(["ready", 'next {"data":{"n":1}}']);
+    data.close();
+  });
+
+  test("ready is skipped for a subscription that failed before its acknowledgement", () => {
+    const data = client();
+    const log: string[] = [];
+    const subscription = data.subscribe(REQUEST, KEY, {
+      next: () => {},
+      ready: () => log.push("ready"),
+      error: (error) => log.push(`error ${error.code}`),
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.message({ type: "connection_ack" });
+    socket.message({
+      type: "error",
+      id: subscription.id,
+      payload: { errors: [{ errorType: "MaxSubscriptionsReachedError", message: "max" }] },
+    });
+    socket.message({ type: "start_ack", id: subscription.id });
+    expect(log).toEqual([`error ${DATA_CODES.subscriptionFailed}`]);
+    data.close();
+  });
+
+  test("an error handler can subscribe again after the socket drops", () => {
+    const data = client();
+    const again = recorder();
+    let retried = false;
+    data.subscribe(REQUEST, KEY, {
+      next: () => {},
+      error: () => {
+        if (retried) return;
+        retried = true;
+        data.subscribe(REQUEST, KEY, again.handlers);
+      },
+    });
+    const first = lastSocket();
+    first.open();
+    first.message({ type: "connection_ack" });
+    first.drop(1006);
+    expect(FakeSocket.instances.length).toBe(2);
+    const second = lastSocket();
+    second.open();
+    second.message({ type: "connection_ack" });
+    const id = (second.frames()[1] as { id: string }).id;
+    second.message({ type: "start_ack", id });
+    second.message({ type: "data", id, payload: { data: { n: 1 } } });
+    first.drop(1006);
+    expect(again.log).toEqual(['next {"data":{"n":1}}']);
     data.close();
   });
 

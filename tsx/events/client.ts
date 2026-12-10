@@ -31,8 +31,10 @@ export function eventsConfigFromOutputs(outputs: EventsOutputs): EventsConfig {
 }
 
 // `next` gets each event; `error` runs at most once, and never after the caller unsubscribed.
+// `ready` runs once the server acknowledges; events published before then are never delivered.
 export interface ChannelHandlers {
   next(event: unknown): void;
+  ready?(): void;
   error?(error: AmplifyError): void;
 }
 
@@ -104,7 +106,8 @@ export class EventsClient {
     register: (live: Live) => void,
   ): Live {
     const now = nowUnixMs();
-    const existing = this.live;
+    // A closed socket can still be `this.live` while its error handlers run.
+    const existing = this.live && !this.live.conn.isClosed() ? this.live : null;
     const socketRequest = existing ? null : connectRequest(this.endpoint, auth, now);
     const live: Live = existing ?? {
       conn: new EventsConnection(this.endpoint, now),
@@ -189,6 +192,11 @@ function dispatch(live: Live, event: EventsEvent): void {
     case "data": {
       const handlers = live.channels.get(event.id);
       if (handlers) safely(() => handlers.next(event.event));
+      return;
+    }
+    case "subscribed": {
+      const handlers = live.channels.get(event.id);
+      if (handlers) safely(() => handlers.ready?.());
       return;
     }
     case "published": {

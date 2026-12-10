@@ -298,7 +298,7 @@ impl RealtimeConnection {
                 })],
                 None => Vec::new(),
             },
-            (Some("error" | "connection_error"), None) => {
+            (Some("connection_error"), _) | (Some("error"), None) => {
                 self.fail(frame_error(&message, CONNECTION_FAILED))
             }
             _ => Vec::new(),
@@ -690,6 +690,23 @@ mod tests {
         assert!(
             matches!(events(&id_less).last(), Some(RealtimeEvent::Disconnected { error: Some(e) }) if e.code == CONNECTION_FAILED)
         );
+    }
+
+    #[test]
+    fn a_connection_error_with_an_id_still_fails_the_connection() {
+        let mut conn = connection();
+        ready(&mut conn, 300_000);
+        conn.subscribe("1", &request(), &key(), 0).unwrap();
+        let actions = conn.received(
+            r#"{"type":"connection_error","id":"1","payload":{"errors":[{"errorType":"UnauthorizedException","message":"bad"}]}}"#,
+            1,
+        );
+        assert_eq!(closes(&actions), 1);
+        let got = events(&actions);
+        assert!(
+            matches!(&got[0], RealtimeEvent::Failed { id, error } if id == "1" && error.code == UNAUTHORIZED)
+        );
+        assert!(conn.is_closed());
     }
 
     #[test]

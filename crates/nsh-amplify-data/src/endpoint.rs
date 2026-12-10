@@ -43,7 +43,9 @@ impl RealtimeEndpoint {
         };
         let host = authority(&parsed).ok_or_else(|| invalid(graphql_url))?;
         let path = parsed.path().trim_end_matches('/');
-        let realtime_url = if host.contains(".appsync-api.") && host.ends_with(".amazonaws.com") {
+        let appsync = host.contains(".appsync-api.")
+            && (host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn"));
+        let realtime_url = if appsync {
             let realtime_host = host.replacen(".appsync-api.", ".appsync-realtime-api.", 1);
             format!("{scheme}://{realtime_host}{path}")
         } else {
@@ -183,6 +185,18 @@ mod tests {
         let local = RealtimeEndpoint::from_graphql_url("http://127.0.0.1:20002/graphql").unwrap();
         assert_eq!(local.realtime_url, "ws://127.0.0.1:20002/graphql/realtime");
         assert_eq!(local.host, "127.0.0.1:20002");
+    }
+
+    #[test]
+    fn china_partition_hosts_map_to_the_realtime_host() {
+        let endpoint = RealtimeEndpoint::from_graphql_url(
+            "https://abc.appsync-api.cn-north-1.amazonaws.com.cn/graphql",
+        )
+        .unwrap();
+        assert_eq!(
+            endpoint.realtime_url,
+            "wss://abc.appsync-realtime-api.cn-north-1.amazonaws.com.cn/graphql"
+        );
     }
 
     #[test]

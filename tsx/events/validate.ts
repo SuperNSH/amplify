@@ -13,9 +13,8 @@ export function validateId(id: string): void {
   }
 }
 
-// AWS's channel grammar: 1 to 5 `/`-separated segments of 1 to 50 `[A-Za-z0-9-]` that start
-// and end alphanumeric, with optional leading and trailing `/`.
-// Subscriptions may end in a `*` wildcard segment after the namespace.
+// Channels are 1 to 5 `/`-separated segments of 1 to 50 `[A-Za-z0-9-]`, with no edge dash.
+// A `*` wildcard is allowed only as the last segment, and only when subscribing.
 export function validateChannel(channel: string, allowWildcard: boolean): void {
   const invalid = () =>
     new AmplifyError(

@@ -310,7 +310,7 @@ impl EventsConnection {
             },
             (Some("publish_error"), Some(id)) => self.fail_op(id, Some(Kind::Publish), &message),
             (Some("error"), Some(id)) => self.fail_op(id, None, &message),
-            (Some("error" | "connection_error"), None) => {
+            (Some("connection_error"), _) | (Some("error"), None) => {
                 self.fail(errors_error(message.get("errors"), CONNECTION_FAILED))
             }
             _ => Vec::new(),
@@ -895,6 +895,22 @@ mod tests {
         assert!(
             matches!(events(&actions).last(), Some(EventsEvent::Disconnected { error: Some(e) }) if e.code == CONNECTION_FAILED)
         );
+    }
+
+    #[test]
+    fn a_connection_error_with_an_id_still_fails_the_connection() {
+        let mut conn = connection();
+        ready(&mut conn, 300_000);
+        conn.subscribe("s1", "/default/*", &key(), 0).unwrap();
+        let actions = conn.received(
+            r#"{"type":"connection_error","id":"s1","errors":[{"errorType":"UnauthorizedException","message":"no"}]}"#,
+            1,
+        );
+        assert_eq!(closes(&actions), 1);
+        assert!(
+            matches!(&events(&actions)[0], EventsEvent::Failed { id, error } if id == "s1" && error.code == UNAUTHORIZED)
+        );
+        assert!(conn.is_closed());
     }
 
     #[test]

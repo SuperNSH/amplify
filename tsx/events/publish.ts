@@ -53,10 +53,21 @@ export function publishResult(value: Json): PublishResult {
   };
 }
 
-// Each event travels as its own JSON string.
+// Each event travels as its own JSON string; JSON cannot encode undefined, BigInt or cycles.
 export function encodeEvents(events: unknown[]): string[] {
   validateBatch(events.length);
-  return events.map((event) => JSON.stringify(event));
+  return events.map((event, index) => {
+    let json: string | undefined;
+    try {
+      json = JSON.stringify(event);
+    } catch {
+      json = undefined;
+    }
+    if (json === undefined) {
+      throw new AmplifyError(EVENTS_CODES.invalidBatch, `event ${index} is not JSON-serialisable`);
+    }
+    return json;
+  });
 }
 
 // `errorType: message` of the first error, and whether any error is `Unauthorized*`.

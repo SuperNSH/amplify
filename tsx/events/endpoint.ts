@@ -33,7 +33,8 @@ export function eventsEndpoint(httpUrl: string): EventsEndpoint {
   if (!scheme || !parsed.host) throw invalid(httpUrl);
   const host = parsed.host;
   const path = parsed.pathname.replace(/\/+$/, "");
-  const appsync = host.includes(".appsync-api.") && host.endsWith(".amazonaws.com");
+  const appsync =
+    host.includes(".appsync-api.") && (host.endsWith(".amazonaws.com") || host.endsWith(".amazonaws.com.cn"));
   const realtimeHost = appsync ? host.replace(".appsync-api.", ".appsync-realtime-api.") : host;
   return {
     httpUrl: `${parsed.protocol}//${host}${path}`,

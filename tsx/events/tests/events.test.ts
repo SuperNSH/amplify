@@ -20,7 +20,7 @@ import {
   validateChannel,
   validateId,
 } from "../index";
-import { installFakeSocket, lastSocket } from "./fake-socket";
+import { FakeSocket, installFakeSocket, lastSocket } from "./fake-socket";
 
 const HTTP = "https://abc.appsync-api.us-east-1.amazonaws.com/event";
 const HOST = "abc.appsync-api.us-east-1.amazonaws.com";
@@ -91,6 +91,12 @@ describe("auth and endpoint", () => {
       "wss://events.example.test/event/realtime",
     );
     expect(codeOf(() => eventsEndpoint("wss://x/event"))).toBe(EVENTS_CODES.invalidEndpoint);
+  });
+
+  test("China partition hosts map to the realtime host", () => {
+    expect(eventsEndpoint("https://abc.appsync-api.cn-north-1.amazonaws.com.cn/event").realtimeUrl).toBe(
+      "wss://abc.appsync-realtime-api.cn-north-1.amazonaws.com.cn/event/realtime",
+    );
   });
 
   test("the handshake carries auth only in the subprotocol", () => {
@@ -335,6 +341,18 @@ describe("aws-appsync-event-ws state machine", () => {
     });
   });
 
+  test("a connection_error that carries an id still fails the connection", () => {
+    const conn = connection();
+    ready(conn, 300_000);
+    conn.subscribe("s1", "/default/*", KEY, 0);
+    const actions = conn.received('{"type":"connection_error","id":"s1","errors":[{"errorType":"UnauthorizedException","message":"no"}]}', 1);
+    expect(closes(actions)).toBe(1);
+    expect(events(actions)).toMatchObject([
+      { type: "failed", id: "s1", error: { code: EVENTS_CODES.unauthorized } },
+      { type: "disconnected", error: { code: EVENTS_CODES.unauthorized } },
+    ]);
+  });
+
   test("every operation resolves exactly once across a disconnect", () => {
     const conn = connection();
     const log: Action[] = [...conn.opened()];
@@ -435,6 +453,89 @@ describe("EventsClient over the global WebSocket", () => {
     await expect(publish).rejects.toMatchObject({ code: EVENTS_CODES.connectionLost });
   });
 
+  test("ready runs once, when the server acknowledges the subscription", () => {
+    const events = client();
+    const log: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: (event) => log.push(`next ${JSON.stringify(event)}`),
+      ready: () => log.push("ready"),
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.message({ type: "connection_ack" });
+    expect(log).toEqual([]);
+    socket.message({ type: "subscribe_success", id: subscription.id });
+    socket.message({ type: "subscribe_success", id: subscription.id });
+    socket.message({ type: "data", id: subscription.id, event: '{"n":1}' });
+    expect(log).toEqual(["ready", 'next {"n":1}']);
+    events.close();
+  });
+
+  test("ready is skipped for a subscription that failed before its acknowledgement", () => {
+    const events = client();
+    const log: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      ready: () => log.push("ready"),
+      error: (error) => log.push(`error ${error.code}`),
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.message({ type: "connection_ack" });
+    socket.message({ type: "subscribe_error", id: subscription.id, errors: [{ errorType: "X", message: "no" }] });
+    socket.message({ type: "subscribe_success", id: subscription.id });
+    expect(log).toEqual([`error ${EVENTS_CODES.subscribeFailed}`]);
+    events.close();
+  });
+
+  test("an error handler can subscribe again after the socket drops", () => {
+    const events = client();
+    const seen: unknown[] = [];
+    let retried = false;
+    events.subscribe("/default/*", KEY, {
+      next: () => {},
+      error: () => {
+        if (retried) return;
+        retried = true;
+        events.subscribe("/default/*", KEY, { next: (event) => seen.push(event) });
+      },
+    });
+    const first = lastSocket();
+    first.open();
+    first.message({ type: "connection_ack" });
+    first.drop(1006);
+    expect(FakeSocket.instances.length).toBe(2);
+    const second = lastSocket();
+    second.open();
+    second.message({ type: "connection_ack" });
+    const id = (second.frames()[1] as { id: string }).id;
+    second.message({ type: "subscribe_success", id });
+    second.message({ type: "data", id, event: '{"n":1}' });
+    first.drop(1006);
+    expect(seen).toEqual([{ n: 1 }]);
+    events.close();
+  });
+
+  test("an error handler can publish on the replacement socket", async () => {
+    const events = client();
+    const publishes: Promise<unknown>[] = [];
+    events.subscribe("/default/*", KEY, {
+      next: () => {},
+      error: () => publishes.push(events.publishRealtime("/default/chat", [1], KEY)),
+    });
+    const first = lastSocket();
+    first.open();
+    first.message({ type: "connection_ack" });
+    first.drop(1006);
+    const second = lastSocket();
+    second.open();
+    second.message({ type: "connection_ack" });
+    const id = (second.frames()[1] as { id: string }).id;
+    second.message({ type: "publish_success", id, successful: [{ identifier: "i", index: 0 }], failed: [] });
+    expect(await publishes[0]).toEqual({ successful: [{ identifier: "i", index: 0 }], failed: [] });
+    events.close();
+  });
+
   test("closing rejects pending publishes and silences subscriptions", async () => {
     const events = client();
     const errors: string[] = [];
@@ -443,6 +544,21 @@ describe("EventsClient over the global WebSocket", () => {
     events.close();
     await expect(publish).rejects.toMatchObject({ code: EVENTS_CODES.connectionClosed });
     expect(errors).toEqual([]);
+  });
+
+  test("events JSON cannot encode reject before any socket opens", async () => {
+    const events = client();
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    for (const bad of [undefined, () => 1, 10n, cyclic]) {
+      await expect(events.publish("/default/chat", [bad], KEY)).rejects.toMatchObject({
+        code: EVENTS_CODES.invalidBatch,
+      });
+      await expect(events.publishRealtime("/default/chat", [bad], KEY)).rejects.toMatchObject({
+        code: EVENTS_CODES.invalidBatch,
+      });
+    }
+    expect(() => lastSocket()).toThrow();
   });
 
   test("invalid input rejects before any socket opens", async () => {

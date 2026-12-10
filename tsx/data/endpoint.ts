@@ -35,7 +35,8 @@ export function realtimeEndpoint(graphqlUrl: string): RealtimeEndpoint {
   if (!scheme || !parsed.host) throw invalid(graphqlUrl);
   const host = parsed.host;
   const path = parsed.pathname.replace(/\/+$/, "");
-  const appsync = host.includes(".appsync-api.") && host.endsWith(".amazonaws.com");
+  const appsync =
+    host.includes(".appsync-api.") && (host.endsWith(".amazonaws.com") || host.endsWith(".amazonaws.com.cn"));
   const realtimeUrl = appsync
     ? `${scheme}://${host.replace(".appsync-api.", ".appsync-realtime-api.")}${path}`
     : `${scheme}://${host}${path}/realtime`;

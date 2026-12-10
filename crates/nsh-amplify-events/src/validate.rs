@@ -24,10 +24,8 @@ pub fn validate_id(id: &str) -> Result<(), AmplifyError> {
     }
 }
 
-/// AWS's channel grammar: 1 to 5 `/`-separated segments of 1 to 50 `[A-Za-z0-9-]` that start
-/// and end alphanumeric, with optional leading and trailing `/`
-/// (`^\/?[A-Za-z0-9](?:[A-Za-z0-9-]{0,48}[A-Za-z0-9])?(?:\/...){0,4}\/?$`).
-/// Subscriptions may end in a `*` wildcard segment after the namespace.
+/// Channels are 1 to 5 `/`-separated segments of 1 to 50 `[A-Za-z0-9-]`, with no edge dash.
+/// A `*` wildcard is allowed only as the last segment, and only when subscribing.
 pub fn validate_channel(channel: &str, allow_wildcard: bool) -> Result<(), AmplifyError> {
     let invalid = || {
         AmplifyError::new(

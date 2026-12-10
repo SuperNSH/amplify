@@ -41,7 +41,9 @@ impl EventsEndpoint {
             None => host.to_owned(),
         };
         let path = parsed.path().trim_end_matches('/');
-        let realtime_host = if host.contains(".appsync-api.") && host.ends_with(".amazonaws.com") {
+        let appsync = host.contains(".appsync-api.")
+            && (host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn"));
+        let realtime_host = if appsync {
             host.replacen(".appsync-api.", ".appsync-realtime-api.", 1)
         } else {
             host.clone()
@@ -146,6 +148,18 @@ mod tests {
                 .unwrap_err()
                 .code,
             INVALID_ENDPOINT
+        );
+    }
+
+    #[test]
+    fn china_partition_hosts_map_to_the_realtime_host() {
+        let endpoint = EventsEndpoint::from_http_url(
+            "https://abc.appsync-api.cn-north-1.amazonaws.com.cn/event",
+        )
+        .unwrap();
+        assert_eq!(
+            endpoint.realtime_url,
+            "wss://abc.appsync-realtime-api.cn-north-1.amazonaws.com.cn/event/realtime"
         );
     }
 

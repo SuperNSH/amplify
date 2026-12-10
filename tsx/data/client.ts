@@ -34,10 +34,11 @@ export function dataConfigFromOutputs(outputs: DataOutputs): DataConfig {
   };
 }
 
-// `next` gets each `data` payload; then exactly one of `error` or `complete` runs,
-// or neither once the caller unsubscribed.
+// `next` gets each `data` payload; then one of `error` or `complete`, or neither after unsubscribe.
+// `ready` runs once the server acknowledges; payloads published before then are never delivered.
 export interface SubscriptionHandlers {
   next(payload: unknown): void;
+  ready?(): void;
   error?(error: AmplifyError): void;
   complete?(): void;
 }
@@ -87,7 +88,8 @@ export class DataClient {
   ): DataSubscription {
     const id = crypto.randomUUID();
     const now = nowUnixMs();
-    const existing = this.live;
+    // A closed socket can still be `this.live` while its error handlers run.
+    const existing = this.live && !this.live.conn.isClosed() ? this.live : null;
     const socketRequest = existing ? null : connectRequest(this.endpoint, auth, this.transport, now);
     const live: Live = existing ?? {
       conn: new RealtimeConnection(this.endpoint, now),
@@ -174,6 +176,11 @@ export class DataClient {
 }
 
 function dispatch(live: Live, event: RealtimeEvent): void {
+  if (event.type === "started") {
+    const handlers = live.handlers.get(event.id);
+    if (handlers) safely(() => handlers.ready?.());
+    return;
+  }
   if (event.type === "data") {
     const handlers = live.handlers.get(event.id);
     if (handlers) safely(() => handlers.next(event.payload));
