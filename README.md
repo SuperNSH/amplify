@@ -14,10 +14,10 @@ The Rust crates and the TSX package keep the same names, error codes and behavio
 
 ## Install
 
-Rust apps add the crates they use from this repository until they are published to crates.io:
+Rust apps add the crates they use:
 
 ```sh
-cargo add --git https://github.com/SuperNSH/amplify nsh-amplify-core nsh-amplify-auth nsh-amplify-storage
+cargo add nsh-amplify-core nsh-amplify-auth nsh-amplify-storage
 ```
 
 TSX apps add the package from a checkout until it is published, as a path dependency in the app's `nsh.json`:
