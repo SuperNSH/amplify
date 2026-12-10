@@ -1,5 +1,7 @@
 import "./node-crypto";
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, test } from "bun:test";
+import { fromConfig, fromValue } from "../../core/config";
 import type { AmplifyError } from "../../core/error";
 import {
   ACK_TIMEOUT_MS,
@@ -23,6 +25,7 @@ import {
 } from "../index";
 import { FakeSocket, installFakeSocket, lastSocket } from "./fake-socket";
 
+const FIXTURE = readFileSync(new URL("../../../fixtures/amplify_outputs.json", import.meta.url), "utf8");
 const HTTP = "https://abc.appsync-api.us-east-1.amazonaws.com/event";
 const HOST = "abc.appsync-api.us-east-1.amazonaws.com";
 const REALTIME = "wss://abc.appsync-realtime-api.us-east-1.amazonaws.com/event/realtime";
@@ -199,12 +202,32 @@ describe("HTTP publish", () => {
   });
 
   test("config reads custom.events", () => {
-    const config = eventsConfigFromOutputs({
-      url: HTTP,
-      aws_region: "us-east-1",
-      default_authorization_type: "AWS_IAM",
+    const events = fromConfig(FIXTURE).events;
+    if (!events) throw new Error("fixture has no custom.events section");
+    const config = eventsConfigFromOutputs(events);
+    expect(config).toEqual({
+      url: "https://example00000000000000000.appsync-api.us-east-1.amazonaws.com/event",
+      region: "us-east-1",
+      apiKey: "da2-exampleexampleexample000",
+      defaultAuthMode: "API_KEY",
     });
-    expect(config).toEqual({ url: HTTP, region: "us-east-1", apiKey: null, defaultAuthMode: "AWS_IAM" });
+    expect(new EventsClient(config).endpoint.realtimeUrl).toBe(
+      "wss://example00000000000000000.appsync-realtime-api.us-east-1.amazonaws.com/event/realtime",
+    );
+  });
+
+  test("IAM events outputs carry no api key", () => {
+    const events = fromValue({
+      version: "1",
+      custom: { events: { url: HTTP, aws_region: "us-east-1", default_authorization_type: "AWS_IAM" } },
+    }).events;
+    if (!events) throw new Error("value has no custom.events section");
+    expect(eventsConfigFromOutputs(events)).toEqual({
+      url: HTTP,
+      region: "us-east-1",
+      apiKey: null,
+      defaultAuthMode: "AWS_IAM",
+    });
   });
 });
 

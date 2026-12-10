@@ -1,3 +1,4 @@
+import type { DataOutputs } from "../core/config";
 import { type AmplifyError, toAmplifyError } from "../core/error";
 import { nowUnixMs } from "../core/transport";
 import { type AuthMode, type Authorization, parseAuthMode } from "./auth";
@@ -10,14 +11,6 @@ import {
 import { type GraphQLRequest, type GraphQLResponse, graphql } from "./graphql";
 import { type Action, type RealtimeEvent, RealtimeConnection } from "./realtime";
 
-// The `data` block of `amplify_outputs.json`, as written there.
-export interface DataOutputs {
-  aws_region: string;
-  url: string;
-  api_key?: string | null;
-  default_authorization_type: string;
-}
-
 export interface DataConfig {
   url: string;
   region: string;
@@ -28,9 +21,9 @@ export interface DataConfig {
 export function dataConfigFromOutputs(outputs: DataOutputs): DataConfig {
   return {
     url: outputs.url,
-    region: outputs.aws_region,
-    apiKey: outputs.api_key ?? null,
-    defaultAuthMode: parseAuthMode(outputs.default_authorization_type),
+    region: outputs.awsRegion,
+    apiKey: outputs.apiKey,
+    defaultAuthMode: parseAuthMode(outputs.defaultAuthorizationType),
   };
 }
 

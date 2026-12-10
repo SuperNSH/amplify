@@ -41,6 +41,17 @@ let outputs = nsh_amplify_core::from_config(include_str!("../amplify_outputs.jso
 let app = nsh_amplify_core::configure(outputs);
 ```
 
+```tsx
+import outputs from "./amplify_outputs.json";
+import { configure, fromValue } from "nsh-amplify/core";
+import { DataClient, dataConfigFromOutputs } from "nsh-amplify/data";
+
+const app = configure(fromValue(outputs));
+const data = new DataClient(dataConfigFromOutputs(app.outputs.data!));
+```
+
+`EventsClient` is built the same way, from `eventsConfigFromOutputs(app.outputs.events!)`. `Auth` takes `app`, and `AmplifyStorage.fromOutputs` takes `app.outputs`.
+
 ## Storage
 
 Storage signs every S3 request as a presigned URL (rusty-s3, query-string SigV4), so requests carry no `Authorization`, `Host` or `Content-Length` header and work under browser `fetch` rules. Each operation asks your session provider for fresh Identity Pool credentials; wire it to Auth. Every request is signed when it is sent, so a long multipart upload or `list` never sends a URL past its 5-minute lifetime, and the provider is asked again if the credentials expire mid-operation.

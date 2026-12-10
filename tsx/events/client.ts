@@ -1,3 +1,4 @@
+import type { EventsOutputs } from "../core/config";
 import { AmplifyError, toAmplifyError } from "../core/error";
 import { nowUnixMs } from "../core/transport";
 import { type AuthMode, type Authorization, parseAuthMode } from "./auth";
@@ -5,14 +6,6 @@ import { type EventsEndpoint, connectRequest, eventsEndpoint } from "./endpoint"
 import { EVENTS_CODES } from "./error";
 import { type PublishResult, publish } from "./publish";
 import { type Action, type EventsEvent, EventsConnection } from "./realtime";
-
-// `custom.events` in `amplify_outputs.json`, as written there.
-export interface EventsOutputs {
-  url: string;
-  aws_region: string;
-  default_authorization_type: string;
-  api_key?: string | null;
-}
 
 export interface EventsConfig {
   url: string;
@@ -24,9 +17,9 @@ export interface EventsConfig {
 export function eventsConfigFromOutputs(outputs: EventsOutputs): EventsConfig {
   return {
     url: outputs.url,
-    region: outputs.aws_region,
-    apiKey: outputs.api_key ?? null,
-    defaultAuthMode: parseAuthMode(outputs.default_authorization_type),
+    region: outputs.awsRegion,
+    apiKey: outputs.apiKey,
+    defaultAuthMode: parseAuthMode(outputs.defaultAuthorizationType),
   };
 }
 

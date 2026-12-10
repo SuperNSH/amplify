@@ -17,6 +17,5 @@ export { EventsClient, eventsConfigFromOutputs } from "./client";
 export type {
   ChannelHandlers,
   EventsConfig,
-  EventsOutputs,
   EventsSubscription,
 } from "./client";

@@ -16,7 +16,6 @@ export { DataClient, dataConfigFromOutputs } from "./client";
 export type {
   DataClientOptions,
   DataConfig,
-  DataOutputs,
   DataSubscription,
   SubscriptionHandlers,
 } from "./client";

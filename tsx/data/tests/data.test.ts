@@ -1,5 +1,7 @@
 import "./node-crypto";
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, test } from "bun:test";
+import { fromConfig } from "../../core/config";
 import type { AmplifyError } from "../../core/error";
 import {
   ACK_TIMEOUT_MS,
@@ -24,6 +26,7 @@ import {
 } from "../index";
 import { FakeSocket, installFakeSocket, lastSocket } from "./fake-socket";
 
+const FIXTURE = readFileSync(new URL("../../../fixtures/amplify_outputs.json", import.meta.url), "utf8");
 const GRAPHQL = "https://abc.appsync-api.us-east-1.amazonaws.com/graphql";
 const HOST = "abc.appsync-api.us-east-1.amazonaws.com";
 const KEY: Authorization = { mode: "API_KEY", apiKey: "da2-key" };
@@ -222,14 +225,18 @@ describe("graphql over https", () => {
   });
 
   test("config reads the data outputs", () => {
-    const config = dataConfigFromOutputs({
-      aws_region: "us-east-1",
-      url: GRAPHQL,
-      api_key: "da2-fakefixturekey",
-      default_authorization_type: "API_KEY",
+    const data = fromConfig(FIXTURE).data;
+    if (!data) throw new Error("fixture has no data section");
+    const config = dataConfigFromOutputs(data);
+    expect(config).toEqual({
+      url: "https://example00000000000000000.appsync-api.us-east-1.amazonaws.com/graphql",
+      region: "us-east-1",
+      apiKey: "da2-exampleexampleexample000",
+      defaultAuthMode: "AMAZON_COGNITO_USER_POOLS",
     });
-    expect(config.defaultAuthMode).toBe("API_KEY");
-    expect(config.apiKey).toBe("da2-fakefixturekey");
+    expect(new DataClient(config).endpoint.realtimeUrl).toBe(
+      "wss://example00000000000000000.appsync-realtime-api.us-east-1.amazonaws.com/graphql",
+    );
   });
 });
 
