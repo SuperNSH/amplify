@@ -28,7 +28,7 @@ export class MemoryStore implements KeyValueStore {
 }
 
 /** The engine's persistent `Storage` (`localStorage` on the web). */
-export class StorageStore implements KeyValueStore {
+export class EngineStore implements KeyValueStore {
   async get(key: string): Promise<string | null> {
     try {
       return await Storage.getItem(key);

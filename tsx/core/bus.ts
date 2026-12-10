@@ -24,6 +24,15 @@ export class EventBus {
   dispatch(channel: string, event: string, payload: unknown): void {
     const snapshot = this.listeners.filter((entry) => entry.channel === channel);
     const hubEvent: HubEvent = { channel, event, payload };
-    for (const entry of snapshot) entry.listener(hubEvent);
+    for (const entry of snapshot) {
+      // A throwing listener must not stop the sender or the listeners after it.
+      try {
+        entry.listener(hubEvent);
+      } catch (error) {
+        queueMicrotask(() => {
+          throw error;
+        });
+      }
+    }
   }
 }

@@ -47,6 +47,7 @@ impl EventBus {
         state.listeners.retain(|(known, _, _)| *known != id.0);
     }
 
+    /// Listeners must not panic: a panic unwinds into the operation that sent the event.
     pub fn dispatch(&self, channel: &str, event: &str, payload: JsonValue) {
         // Listeners run outside the lock so one may listen, remove or dispatch.
         let snapshot: Vec<Listener> = {

@@ -11,6 +11,7 @@ const { canonicalRequest, signRequest, toHeaders } = await import("../sigv4");
 const { headerRecord, send, withTimeout } = await import("../transport");
 const { fromValue } = await import("../config");
 const { NativeHost } = await import("../host");
+const { EventBus } = await import("../bus");
 
 const PRESIGNED =
   "https://user:pw@bucket.s3.us-east-1.amazonaws.com/photos/a.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAEXAMPLE%2F20240305%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Security-Token=live-session-token&X-Amz-Signature=deadbeef#frag";
@@ -282,4 +283,31 @@ test("an empty identity pool id is no identity pool", () => {
     },
   });
   expect(outputs.auth?.identityPoolId).toBe(null);
+});
+
+describe("hub", () => {
+  test("a throwing listener neither stops the sender nor the listeners after it", () => {
+    const bus = new EventBus();
+    const boom = new Error("listener failed");
+    const reported: (() => void)[] = [];
+    let second = false;
+    bus.listen("auth", () => {
+      throw boom;
+    });
+    bus.listen("auth", () => {
+      second = true;
+    });
+    const realQueueMicrotask = globalThis.queueMicrotask;
+    globalThis.queueMicrotask = (callback: () => void) => {
+      reported.push(callback);
+    };
+    try {
+      expect(() => bus.dispatch("auth", "signedIn", null)).not.toThrow();
+      expect(second).toBe(true);
+      expect(reported).toHaveLength(1);
+      expect(() => reported[0]()).toThrow(boom);
+    } finally {
+      globalThis.queueMicrotask = realQueueMicrotask;
+    }
+  });
 });

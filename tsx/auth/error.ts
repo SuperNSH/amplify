@@ -38,6 +38,7 @@ export function wireError(status: number, wireType: string | null): AmplifyError
   const [code, human] = ((): [string, string] => {
     switch (wire) {
       case "NotAuthorizedException":
+      case "RefreshTokenReuseException":
         return [AUTH_CODES.notAuthorized, "Cognito refused the credentials or token"];
       case "UserNotFoundException":
         return [AUTH_CODES.userNotFound, "no such user in the pool"];

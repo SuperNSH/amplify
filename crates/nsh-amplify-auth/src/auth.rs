@@ -25,7 +25,10 @@ use crate::wire::{
 };
 
 pub const HUB_CHANNEL: &str = "auth";
+/// How close to expiry AWS credentials are fetched again.
 pub const REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
+/// How close to expiry the user's tokens are refreshed; Cognito allows lifetimes of 5 minutes.
+pub const TOKEN_REFRESH_MARGIN_MS: i64 = 60 * 1000;
 /// How long one Cognito call through [`FetchTransport`] may take before `core/timeout`.
 pub const REQUEST_TIMEOUT_MS: u64 = 30_000;
 
@@ -299,8 +302,7 @@ impl Auth {
         Ok(user)
     }
 
-    /// Forgets the session on this device and abandons any sign-in or refresh in flight.
-    /// The process is signed out even on an error, which says the device may still
+    /// Signs out on this device and abandons any call in flight; an error means the device may still
     /// hold the record. The guest identity id stays for the next guest.
     pub fn sign_out(&self) -> Result<(), AmplifyError> {
         let (had_session, stored) = {
@@ -389,20 +391,14 @@ impl Auth {
         let reply = self
             .call(user_pools_request(
                 &self.config.aws_region,
-                "InitiateAuth",
+                "GetTokensFromRefreshToken",
                 &json!({
-                    "AuthFlow": "REFRESH_TOKEN_AUTH",
                     "ClientId": self.config.user_pool_client_id,
-                    "AuthParameters": { "REFRESH_TOKEN": current.refresh_token },
+                    "RefreshToken": current.refresh_token,
                 }),
             ))
             .await
-            .and_then(
-                |reply| match reply.get("ChallengeName").and_then(JsonValue::as_str) {
-                    Some(name) => Err(unsupported(name)),
-                    None => authentication_result(&reply),
-                },
-            );
+            .and_then(|reply| authentication_result(&reply));
         let tokens = match reply {
             Ok(tokens) => tokens,
             Err(error) => {
@@ -594,7 +590,7 @@ impl Auth {
     }
 
     fn due(&self, session: &StoredSession) -> bool {
-        (self.env.clock)() >= session.expires_at_ms - REFRESH_MARGIN_MS
+        (self.env.clock)() >= session.expires_at_ms - TOKEN_REFRESH_MARGIN_MS
     }
 
     /// Stores a new session unless a sign-out ran since `epoch`. A refused write
@@ -633,8 +629,8 @@ impl Auth {
                 AmplifyError::new(NO_CURRENT_USER, "the session changed while the call ran")
             })?;
         let next = next(current);
-        // Memory moves on even if the device refuses the write: the stored record
-        // still holds a working refresh token, and failing would discard fresh tokens.
+        // Memory moves on even if the device refuses the write: failing here would discard
+        // tokens Cognito has already issued.
         let _ = self.store.set(
             &session_key(&self.config.user_pool_client_id),
             next.encode(),

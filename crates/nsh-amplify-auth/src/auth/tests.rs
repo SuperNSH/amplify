@@ -245,30 +245,27 @@ fn expect_srp(net: &Scripted, password: &str, second: Option<(u16, JsonValue)>) 
     ));
     let srp_a = Arc::new(Mutex::new(String::new()));
     let (seen_a, first_server) = (Arc::clone(&srp_a), Arc::clone(&server));
-    net.expect(
-        "AWSCognitoIdentityProviderService.InitiateAuth",
-        move |body| {
-            assert_eq!(body["AuthFlow"], "USER_SRP_AUTH");
-            assert_eq!(body["ClientId"], CLIENT_ID);
-            let params = body["AuthParameters"].as_object().unwrap();
-            assert!(!params.contains_key("CHALLENGE_NAME"));
-            assert_eq!(params["USERNAME"], "alice");
-            *seen_a.lock().unwrap() = params["SRP_A"].as_str().unwrap().to_owned();
-            (
-                200,
-                json!({
-                    "ChallengeName": "PASSWORD_VERIFIER",
-                    "ChallengeParameters": {
-                        "SALT": first_server.salt.to_str_radix(16),
-                        "SRP_B": first_server.big_b.to_str_radix(16),
-                        "SECRET_BLOCK": STANDARD.encode(b"opaque secret block"),
-                        "USER_ID_FOR_SRP": "srp-user-id",
-                        "USERNAME": "srp-user-id",
-                    },
-                }),
-            )
-        },
-    );
+    net.expect(INITIATE, move |body| {
+        assert_eq!(body["AuthFlow"], "USER_SRP_AUTH");
+        assert_eq!(body["ClientId"], CLIENT_ID);
+        let params = body["AuthParameters"].as_object().unwrap();
+        assert!(!params.contains_key("CHALLENGE_NAME"));
+        assert_eq!(params["USERNAME"], "alice");
+        *seen_a.lock().unwrap() = params["SRP_A"].as_str().unwrap().to_owned();
+        (
+            200,
+            json!({
+                "ChallengeName": "PASSWORD_VERIFIER",
+                "ChallengeParameters": {
+                    "SALT": first_server.salt.to_str_radix(16),
+                    "SRP_B": first_server.big_b.to_str_radix(16),
+                    "SECRET_BLOCK": STANDARD.encode(b"opaque secret block"),
+                    "USER_ID_FOR_SRP": "srp-user-id",
+                    "USERNAME": "srp-user-id",
+                },
+            }),
+        )
+    });
     net.expect(
         "AWSCognitoIdentityProviderService.RespondToAuthChallenge",
         move |body| {
@@ -361,17 +358,12 @@ async fn a_user_pool_error_on_initiate_maps_its_type() {
     enter_runtime!();
     let h = harness(false, false);
     h.net
-        .expect("AWSCognitoIdentityProviderService.InitiateAuth", |_| {
-            cognito_error("UserNotFoundException")
-        });
+        .expect(INITIATE, |_| cognito_error("UserNotFoundException"));
     assert_eq!(
         h.auth.sign_in("alice", "p").await.unwrap_err().code,
         USER_NOT_FOUND
     );
-    h.net
-        .expect("AWSCognitoIdentityProviderService.InitiateAuth", |_| {
-            (200, json!("<html>"))
-        });
+    h.net.expect(INITIATE, |_| (200, json!("<html>")));
     assert_eq!(
         h.auth.sign_in("alice", "p").await.unwrap_err().code,
         INVALID_RESPONSE
@@ -439,13 +431,14 @@ async fn fetch_auth_session_refreshes_due_tokens_and_keeps_the_refresh_token() {
     assert!(fresh.credentials.is_none() && fresh.identity_id.is_none());
 
     h.clock
-        .store(NOW + 3_600_000 - REFRESH_MARGIN_MS, Ordering::SeqCst);
-    h.net
-        .expect("AWSCognitoIdentityProviderService.InitiateAuth", |body| {
-            assert_eq!(body["AuthFlow"], "REFRESH_TOKEN_AUTH");
-            assert_eq!(body["AuthParameters"]["REFRESH_TOKEN"], "refresh-1");
-            (200, tokens("sub-1", "alice", None))
-        });
+        .store(NOW + 3_600_000 - TOKEN_REFRESH_MARGIN_MS, Ordering::SeqCst);
+    h.net.expect(REFRESH, |body| {
+        assert_eq!(
+            body,
+            &json!({ "ClientId": CLIENT_ID, "RefreshToken": "refresh-1" })
+        );
+        (200, tokens("sub-1", "alice", None))
+    });
     let refreshed = h.auth.fetch_auth_session(false).await.unwrap();
     let now = h.clock.load(Ordering::SeqCst);
     assert_eq!(refreshed.tokens.unwrap().expires_at_ms, now + 3_600_000);
@@ -453,10 +446,9 @@ async fn fetch_auth_session_refreshes_due_tokens_and_keeps_the_refresh_token() {
     assert_eq!(stored.refresh_token, "refresh-1");
     assert_eq!(hub_events(&h), vec!["signedIn", "tokenRefresh"]);
 
-    h.net
-        .expect("AWSCognitoIdentityProviderService.InitiateAuth", |_| {
-            (200, tokens("sub-1", "alice", Some("refresh-2")))
-        });
+    h.net.expect(REFRESH, |_| {
+        (200, tokens("sub-1", "alice", Some("refresh-2")))
+    });
     h.auth.fetch_auth_session(true).await.unwrap();
     let stored = StoredSession::decode(&h.store.get(&session_key(CLIENT_ID)).unwrap()).unwrap();
     assert_eq!(stored.refresh_token, "refresh-2");
@@ -470,9 +462,7 @@ async fn a_revoked_refresh_token_signs_the_user_out() {
     expect_srp(&h.net, "Passw0rd!", None);
     h.auth.sign_in("alice", "Passw0rd!").await.unwrap();
     h.net
-        .expect("AWSCognitoIdentityProviderService.InitiateAuth", |_| {
-            cognito_error("NotAuthorizedException")
-        });
+        .expect(REFRESH, |_| cognito_error("NotAuthorizedException"));
     let error = h.auth.fetch_auth_session(true).await.unwrap_err();
     assert_eq!(error.code, NOT_AUTHORIZED);
     assert_eq!(h.auth.current_user(), None);
@@ -494,9 +484,7 @@ async fn a_throttled_refresh_keeps_the_user_signed_in() {
     expect_srp(&h.net, "Passw0rd!", None);
     h.auth.sign_in("alice", "Passw0rd!").await.unwrap();
     h.net
-        .expect("AWSCognitoIdentityProviderService.InitiateAuth", |_| {
-            cognito_error("TooManyRequestsException")
-        });
+        .expect(REFRESH, |_| cognito_error("TooManyRequestsException"));
     assert_eq!(
         h.auth.fetch_auth_session(true).await.unwrap_err().code,
         crate::error::TOO_MANY_REQUESTS
@@ -641,6 +629,7 @@ async fn without_guest_access_or_an_identity_pool_there_are_no_credentials() {
 }
 
 const INITIATE: &str = "AWSCognitoIdentityProviderService.InitiateAuth";
+const REFRESH: &str = "AWSCognitoIdentityProviderService.GetTokensFromRefreshToken";
 
 async fn signed_in(identity_pool: bool) -> Harness {
     let h = harness(identity_pool, false);
@@ -653,11 +642,11 @@ async fn signed_in(identity_pool: bool) -> Harness {
 async fn concurrent_refreshes_share_one_request() {
     enter_runtime!();
     let h = signed_in(false).await;
-    h.net.expect(INITIATE, |_| {
+    h.net.expect(REFRESH, |_| {
         (200, tokens("sub-1", "alice", Some("refresh-2")))
     });
     h.clock
-        .store(NOW + 3_600_000 - REFRESH_MARGIN_MS, Ordering::SeqCst);
+        .store(NOW + 3_600_000 - TOKEN_REFRESH_MARGIN_MS, Ordering::SeqCst);
     let (a, b, c) = tokio::join!(
         h.auth.fetch_auth_session(true),
         h.auth.fetch_auth_session(true),
@@ -674,7 +663,7 @@ async fn concurrent_refreshes_share_one_request() {
 async fn a_hung_refresh_never_blocks_sign_out_or_the_next_refresh() {
     enter_runtime!();
     let h = signed_in(false).await;
-    h.net.hang(INITIATE);
+    h.net.hang(REFRESH);
     let mut hung = Box::pin(h.auth.fetch_auth_session(true));
     assert!(poll_once(&mut hung).await.is_none());
     let mut follower = Box::pin(h.auth.fetch_auth_session(true));
@@ -686,7 +675,7 @@ async fn a_hung_refresh_never_blocks_sign_out_or_the_next_refresh() {
     expect_srp(&h.net, "Passw0rd!", None);
     h.auth.sign_in("alice", "Passw0rd!").await.unwrap();
     h.net
-        .expect(INITIATE, |_| (200, tokens("sub-1", "alice", None)));
+        .expect(REFRESH, |_| (200, tokens("sub-1", "alice", None)));
     h.auth.fetch_auth_session(true).await.unwrap();
     drop(hung);
     assert!(h.net.drained());
@@ -697,13 +686,13 @@ async fn a_hung_refresh_never_blocks_sign_out_or_the_next_refresh() {
 async fn a_cancelled_refresh_hands_over_to_the_next_caller() {
     enter_runtime!();
     let h = signed_in(false).await;
-    h.net.hang(INITIATE);
+    h.net.hang(REFRESH);
     let mut leader = Box::pin(h.auth.fetch_auth_session(true));
     assert!(poll_once(&mut leader).await.is_none());
     let mut follower = Box::pin(h.auth.fetch_auth_session(true));
     assert!(poll_once(&mut follower).await.is_none());
     h.net
-        .expect(INITIATE, |_| (200, tokens("sub-1", "alice", None)));
+        .expect(REFRESH, |_| (200, tokens("sub-1", "alice", None)));
     drop(leader);
     follower.await.unwrap();
     assert!(h.net.drained());
@@ -773,21 +762,19 @@ async fn a_deleted_app_client_on_refresh_signs_the_user_out() {
     enter_runtime!();
     let h = signed_in(false).await;
     h.net
-        .expect(INITIATE, |_| cognito_error("ResourceNotFoundException"));
+        .expect(REFRESH, |_| cognito_error("ResourceNotFoundException"));
     let error = h.auth.fetch_auth_session(true).await.unwrap_err();
     assert_eq!(error.code, RESOURCE_NOT_FOUND);
     assert_eq!(h.auth.current_user(), None);
 }
 
 #[tokio::test]
-async fn a_challenge_on_refresh_is_unsupported_and_keeps_the_user() {
+async fn a_refresh_reply_without_tokens_is_an_invalid_response_and_keeps_the_user() {
     enter_runtime!();
     let h = signed_in(false).await;
-    h.net.expect(INITIATE, |_| {
-        (200, json!({ "ChallengeName": "SMS_MFA", "Session": "s" }))
-    });
+    h.net.expect(REFRESH, |_| (200, json!({})));
     let error = h.auth.fetch_auth_session(true).await.unwrap_err();
-    assert_eq!(error.code, UNSUPPORTED_CHALLENGE);
+    assert_eq!(error.code, INVALID_RESPONSE);
     assert!(h.auth.current_user().is_some());
 }
 
@@ -840,7 +827,7 @@ async fn a_refresh_keeps_an_identity_id_written_while_it_ran() {
     h.net.expect("AWSCognitoIdentityService.GetId", |_| {
         (200, json!({ "IdentityId": "us-east-1:auth-identity" }))
     });
-    h.net.expect(INITIATE, |_| {
+    h.net.expect(REFRESH, |_| {
         (200, tokens("sub-1", "alice", Some("refresh-2")))
     });
     h.net.expect(
@@ -870,4 +857,54 @@ fn token_debug_output_hides_the_tokens() {
         expires_at_ms: 1,
     };
     assert!(!format!("{tokens:?}").contains("secret"));
+}
+
+#[tokio::test]
+async fn a_reused_refresh_token_signs_the_user_out() {
+    enter_runtime!();
+    let h = signed_in(false).await;
+    h.net
+        .expect(REFRESH, |_| cognito_error("RefreshTokenReuseException"));
+    let error = h.auth.fetch_auth_session(true).await.unwrap_err();
+    assert_eq!(error.code, NOT_AUTHORIZED);
+    assert_eq!(h.auth.current_user(), None);
+    assert!(h.store.get(&session_key(CLIENT_ID)).is_none());
+    assert_eq!(
+        hub_events(&h),
+        vec!["signedIn", "tokenRefresh_failure", "signedOut"]
+    );
+}
+
+#[tokio::test]
+async fn a_rotated_refresh_token_is_the_one_the_next_refresh_sends() {
+    enter_runtime!();
+    let h = signed_in(false).await;
+    h.net.expect(REFRESH, |body| {
+        assert_eq!(body["RefreshToken"], "refresh-1");
+        (200, tokens("sub-1", "alice", Some("refresh-2")))
+    });
+    h.auth.fetch_auth_session(true).await.unwrap();
+    h.net.expect(REFRESH, |body| {
+        assert_eq!(body["RefreshToken"], "refresh-2");
+        (200, tokens("sub-1", "alice", None))
+    });
+    h.auth.fetch_auth_session(true).await.unwrap();
+    let stored = StoredSession::decode(&h.store.get(&session_key(CLIENT_ID)).unwrap()).unwrap();
+    assert_eq!(stored.refresh_token, "refresh-2");
+    assert!(h.net.drained());
+}
+
+#[tokio::test]
+async fn a_five_minute_token_is_not_refreshed_on_every_call() {
+    enter_runtime!();
+    let h = harness(false, false);
+    let mut reply = tokens("sub-1", "alice", Some("refresh-1"));
+    reply["AuthenticationResult"]["ExpiresIn"] = json!(300);
+    expect_srp(&h.net, "Passw0rd!", Some((200, reply)));
+    h.auth.sign_in("alice", "Passw0rd!").await.unwrap();
+    h.clock.store(NOW + 1_000, Ordering::SeqCst);
+    h.auth.fetch_auth_session(false).await.unwrap();
+    h.clock.store(NOW + 2_000, Ordering::SeqCst);
+    h.auth.fetch_auth_session(false).await.unwrap();
+    assert_eq!(h.net.seen().len(), 2);
 }

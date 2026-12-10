@@ -8,7 +8,7 @@ import type { HttpRequest, HttpResponse } from "../../core/transport";
 const { AmplifyApp } = await import("../../core/app");
 const { fromValue } = await import("../../core/config");
 const { base64Encode, utf8 } = await import("../../core/bytes");
-const { AUTH_CODES, Auth, MemoryStore, SrpClient, StorageStore, awsDomain, sessionKey, guestIdentityKey, userPoolProvider } =
+const { AUTH_CODES, Auth, EngineStore, MemoryStore, SrpClient, TOKEN_REFRESH_MARGIN_MS, awsDomain, sessionKey, guestIdentityKey, userPoolProvider, wireError } =
   await import("../index");
 const { authenticationResult, userPoolsRequest } = await import("../wire");
 const { decodeSession } = await import("../store");
@@ -18,6 +18,7 @@ const CLIENT_ID = "exampleclientid0000000000";
 const IDENTITY_POOL = "us-east-1:00000000-0000-4000-8000-000000000000";
 const NOW = 1_709_600_523_000;
 const INITIATE = "AWSCognitoIdentityProviderService.InitiateAuth";
+const REFRESH = "AWSCognitoIdentityProviderService.GetTokensFromRefreshToken";
 const RESPOND = "AWSCognitoIdentityProviderService.RespondToAuthChallenge";
 const GET_ID = "AWSCognitoIdentityService.GetId";
 const GET_CREDENTIALS = "AWSCognitoIdentityService.GetCredentialsForIdentity";
@@ -96,7 +97,7 @@ function credentialsReply(withExpiration = true) {
 }
 
 // The fake server does not check the claim: these tests are about state, not SRP math.
-function expectSrp(net: Scripted): void {
+function expectSrp(net: Scripted, respond: unknown = tokens()): void {
   net.expect(INITIATE, () => [
     200,
     {
@@ -109,7 +110,7 @@ function expectSrp(net: Scripted): void {
       },
     },
   ]);
-  net.expect(RESPOND, () => [200, tokens()]);
+  net.expect(RESPOND, () => [200, respond]);
 }
 
 function harness(identityPool = false, guests = false, store = new Device()) {
@@ -152,8 +153,8 @@ beforeEach(resetDevice);
 describe("auth state", () => {
   test("concurrent refreshes share one request", async () => {
     const h = await signedIn();
-    h.net.expect(INITIATE, () => [200, tokens("refresh-2")]);
-    h.clock.now = NOW + 3_600_000 - 5 * 60 * 1000;
+    h.net.expect(REFRESH, () => [200, tokens("refresh-2")]);
+    h.clock.now = NOW + 3_600_000 - TOKEN_REFRESH_MARGIN_MS;
     const [a, b, c] = await Promise.all([
       h.auth.fetchAuthSession(true),
       h.auth.fetchAuthSession(true),
@@ -161,13 +162,13 @@ describe("auth state", () => {
     ]);
     expect(b.tokens).toEqual(a.tokens);
     expect(c.tokens).toEqual(a.tokens);
-    expect(h.net.seen).toEqual([INITIATE, RESPOND, INITIATE]);
+    expect(h.net.seen).toEqual([INITIATE, RESPOND, REFRESH]);
     expect(h.events).toEqual(["signedIn", "tokenRefresh"]);
   });
 
   test("sign-out releases callers stuck on a hung refresh, and the next refresh runs", async () => {
     const h = await signedIn();
-    h.net.expect(INITIATE, "hang");
+    h.net.expect(REFRESH, "hang");
     const hung = h.auth.fetchAuthSession(true);
     const follower = h.auth.fetchAuthSession(true);
     await tick();
@@ -177,7 +178,7 @@ describe("auth state", () => {
 
     expectSrp(h.net);
     await h.auth.signIn("alice", "Passw0rd!");
-    h.net.expect(INITIATE, () => [200, tokens(null)]);
+    h.net.expect(REFRESH, () => [200, tokens(null)]);
     await h.auth.fetchAuthSession(true);
     expect(h.net.steps).toEqual([]);
   });
@@ -232,15 +233,15 @@ describe("auth state", () => {
 
   test("a deleted app client on refresh signs the user out", async () => {
     const h = await signedIn();
-    h.net.expect(INITIATE, () => [400, { __type: "ResourceNotFoundException" }]);
+    h.net.expect(REFRESH, () => [400, { __type: "ResourceNotFoundException" }]);
     expect(await codeOf(h.auth.fetchAuthSession(true))).toBe(AUTH_CODES.resourceNotFound);
     expect(h.auth.currentUser.get()).toBe(null);
   });
 
-  test("a challenge on refresh is unsupported and keeps the user", async () => {
+  test("a refresh reply without tokens is an invalid response and keeps the user", async () => {
     const h = await signedIn();
-    h.net.expect(INITIATE, () => [200, { ChallengeName: "SMS_MFA", Session: "s" }]);
-    expect(await codeOf(h.auth.fetchAuthSession(true))).toBe(AUTH_CODES.unsupportedChallenge);
+    h.net.expect(REFRESH, () => [200, {}]);
+    expect(await codeOf(h.auth.fetchAuthSession(true))).toBe(AUTH_CODES.invalidResponse);
     expect(h.auth.currentUser.get()).not.toBe(null);
   });
 
@@ -264,18 +265,80 @@ describe("auth state", () => {
   test("a refresh keeps an identity id written while it ran", async () => {
     const h = await signedIn(true);
     h.net.expect(GET_ID, () => [200, { IdentityId: "us-east-1:identity" }]);
-    h.net.expect(INITIATE, () => [200, tokens("refresh-2")]);
+    h.net.expect(REFRESH, () => [200, tokens("refresh-2")]);
     h.net.expect(GET_CREDENTIALS, () => [200, credentialsReply()]);
     await Promise.all([h.auth.fetchAuthSession(false), h.auth.fetchAuthSession(true)]);
     const stored = decodeSession((await h.store.get(sessionKey(CLIENT_ID))) as string);
     expect(stored?.refreshToken).toBe("refresh-2");
     expect(stored?.identityId).toBe("us-east-1:identity");
   });
+
+  test("a rotated refresh token is the one the next refresh sends", async () => {
+    const h = await signedIn();
+    h.net.expect(REFRESH, (body) => {
+      expect(body).toEqual({ ClientId: CLIENT_ID, RefreshToken: "refresh-1" });
+      return [200, tokens("refresh-2")];
+    });
+    await h.auth.fetchAuthSession(true);
+    h.net.expect(REFRESH, (body) => {
+      expect(body).toEqual({ ClientId: CLIENT_ID, RefreshToken: "refresh-2" });
+      return [200, tokens(null)];
+    });
+    await h.auth.fetchAuthSession(true);
+    expect(h.net.steps).toEqual([]);
+  });
+
+  test("a reused refresh token signs the user out", async () => {
+    const h = await signedIn();
+    h.net.expect(REFRESH, () => [400, { __type: "RefreshTokenReuseException" }]);
+    expect(await codeOf(h.auth.fetchAuthSession(true))).toBe(AUTH_CODES.notAuthorized);
+    expect(h.auth.currentUser.get()).toBe(null);
+  });
+
+  test("a five-minute token is not refreshed on every call", async () => {
+    const h = harness();
+    const reply = tokens();
+    reply.AuthenticationResult.ExpiresIn = 300;
+    expectSrp(h.net, reply);
+    await h.auth.signIn("alice", "Passw0rd!");
+    h.clock.now = NOW + 1_000;
+    await h.auth.fetchAuthSession();
+    h.clock.now = NOW + 2_000;
+    await h.auth.fetchAuthSession();
+    expect(h.net.seen).toEqual([INITIATE, RESPOND]);
+  });
+
+  test("the auth object does not print its tokens or secrets", async () => {
+    // A MemoryStore would print its own map, session record included; keep the data out of the store's fields.
+    const data = new Map<string, string>();
+    const store = {
+      get: async (key: string) => data.get(key) ?? null,
+      set: async (key: string, value: string) => {
+        data.set(key, value);
+      },
+      remove: async (key: string) => {
+        data.delete(key);
+      },
+    };
+    const h = harness(true, false, store as unknown as Device);
+    expectSrp(h.net);
+    await h.auth.signIn("alice", "Passw0rd!");
+    h.net.expect(GET_ID, () => [200, { IdentityId: "us-east-1:identity" }]);
+    h.net.expect(GET_CREDENTIALS, () => [200, credentialsReply()]);
+    const session = await h.auth.fetchAuthSession();
+    const access = session.tokens?.accessToken;
+    expect(typeof access).toBe("string");
+    for (const printed of [JSON.stringify(Object.assign({}, h.auth)), Bun.inspect(h.auth)]) {
+      expect(printed).not.toContain(access as string);
+      expect(printed).not.toContain("refresh-1");
+      expect(printed).not.toContain("secret-for-tests");
+    }
+  });
 });
 
 describe("the engine store", () => {
   test("refused writes and removals are store failures", async () => {
-    const store = new StorageStore();
+    const store = new EngineStore();
     await store.set("k", "v");
     expect(device.items.get("k")).toBe("v");
     device.refuseSet = true;
@@ -303,6 +366,10 @@ describe("wire", () => {
       authenticationResult({ AuthenticationResult: { AccessToken: "a", IdToken: "i", ...fields } });
     expect(() => result({ ExpiresIn: 86_401 })).toThrow(expect.objectContaining({ code: AUTH_CODES.invalidResponse }));
     expect(result({ ExpiresIn: 60, RefreshToken: "" }).refreshToken).toBe(null);
+  });
+
+  test("a reused refresh token maps like a revoked one", () => {
+    expect(wireError(400, "RefreshTokenReuseException").code).toBe(AUTH_CODES.notAuthorized);
   });
 
   test("an all-zero SRP private key is degenerate", () => {

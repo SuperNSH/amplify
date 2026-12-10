@@ -1,6 +1,5 @@
-//! Single-flight: the first caller runs the work, later callers await its outcome.
-//! A leader that is dropped mid-flight (a cancelled future) or a `reset` releases
-//! the waiters, who then run the work themselves instead of hanging.
+//! Single-flight: the first caller runs the work, later callers await its outcome. If the leader
+//! is dropped or `reset` runs, the waiters run the work themselves instead of hanging.
 
 use std::future::poll_fn;
 use std::sync::Mutex;

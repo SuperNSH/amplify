@@ -31,7 +31,7 @@ pub(crate) fn wire_error(status: u16, wire_type: Option<&str>) -> AmplifyError {
         .map(|name| name.split(':').next().unwrap_or(name).trim())
         .filter(|name| !name.is_empty());
     let (code, human) = match wire {
-        Some("NotAuthorizedException") => {
+        Some("NotAuthorizedException" | "RefreshTokenReuseException") => {
             (NOT_AUTHORIZED, "Cognito refused the credentials or token")
         }
         Some("UserNotFoundException") => (USER_NOT_FOUND, "no such user in the pool"),
@@ -75,6 +75,7 @@ mod tests {
     fn cognito_types_map_to_stable_codes() {
         let cases = [
             ("NotAuthorizedException", NOT_AUTHORIZED),
+            ("RefreshTokenReuseException", NOT_AUTHORIZED),
             ("UserNotFoundException", USER_NOT_FOUND),
             ("UserNotConfirmedException", USER_NOT_CONFIRMED),
             ("PasswordResetRequiredException", PASSWORD_RESET_REQUIRED),

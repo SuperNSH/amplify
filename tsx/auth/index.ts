@@ -11,10 +11,10 @@ import { SrpClient } from "./srp";
 import {
   decodeSession,
   encodeSession,
+  EngineStore,
   guestIdentityKey,
   type KeyValueStore,
   sessionKey,
-  StorageStore,
   type StoredSession,
   storeFailed,
 } from "./store";
@@ -32,11 +32,14 @@ import {
 export { AUTH_CODES, isSessionLost, wireError } from "./error";
 export { type RandomSource, SystemRandom } from "./random";
 export { cognitoTimestamp, padHex, type PasswordClaim, poolName, SrpClient } from "./srp";
-export { guestIdentityKey, type KeyValueStore, MemoryStore, sessionKey, StorageStore } from "./store";
+export { EngineStore, guestIdentityKey, type KeyValueStore, MemoryStore, sessionKey } from "./store";
 export { awsDomain, userPoolProvider } from "./wire";
 
 export const HUB_CHANNEL = "auth";
+/** How close to expiry AWS credentials are fetched again. */
 export const REFRESH_MARGIN_MS = 5 * 60 * 1000;
+/** How close to expiry the user's tokens are refreshed; Cognito allows lifetimes of 5 minutes. */
+export const TOKEN_REFRESH_MARGIN_MS = 60 * 1000;
 /** How long one Cognito call through {@link FetchTransport} may take before `core/timeout`. */
 export const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -91,10 +94,10 @@ export class Auth {
   private readonly app: AmplifyApp;
   private readonly config: AuthOutputs;
   private readonly env: AuthEnv;
-  private session: StoredSession | null = null;
+  #session: StoredSession | null = null;
   /** Every sign-in and sign-out advances it: a call begun in an older epoch must not write its result. */
   private epoch = 0;
-  private credentials: CachedCredentials | null = null;
+  #credentials: CachedCredentials | null = null;
   private signingIn = false;
   private refreshing: Flight<StoredSession> | null = null;
   private identifying: (Flight<CachedCredentials> & { userId: string | null }) | null = null;
@@ -109,7 +112,7 @@ export class Auth {
     this.app = app;
     this.config = app.outputs.auth;
     this.env = {
-      store: env.store ?? new StorageStore(),
+      store: env.store ?? new EngineStore(),
       transport: env.transport ?? new FetchTransport(),
       random: env.random ?? new SystemRandom(),
       clock: env.clock ?? nowUnixMs,
@@ -124,8 +127,8 @@ export class Auth {
 
   private async restore(): Promise<void> {
     const text = await this.env.store.get(sessionKey(this.config.userPoolClientId));
-    this.session = text === null ? null : decodeSession(text);
-    this.currentUser.set(this.session && userOf(this.session));
+    this.#session = text === null ? null : decodeSession(text);
+    this.currentUser.set(this.#session && userOf(this.#session));
   }
 
   /** One sign-in at a time; a sign-out while it runs discards its result. */
@@ -133,7 +136,7 @@ export class Auth {
     requireText(username, "username");
     requireText(password, "password");
     await this.ready;
-    if (this.session !== null) {
+    if (this.#session !== null) {
       throw new AmplifyError(AUTH_CODES.alreadySignedIn, "a user is signed in; sign out first");
     }
     if (this.signingIn) throw new AmplifyError(AUTH_CODES.alreadySignedIn, "a sign-in is already in flight");
@@ -198,26 +201,25 @@ export class Auth {
     };
     const user = userOf(session);
     await this.beginSession(epoch, session);
-    this.credentials = null;
+    this.#credentials = null;
     this.currentUser.set(user);
     this.hub("signedIn", { username: user.username, userId: user.userId });
     return user;
   }
 
-  /** Forgets the session on this device and abandons any sign-in or refresh in flight.
-   * The app is signed out even when this throws, which says the device may still
+  /** Signs out on this device and abandons any call in flight; an error means the device may still
    * hold the record. The guest identity id stays for the next guest. */
   async signOut(): Promise<void> {
     await this.ready;
     this.epoch += 1;
-    const hadSession = this.session !== null;
-    this.session = null;
+    const hadSession = this.#session !== null;
+    this.#session = null;
     const abandoned = new AmplifyError(AUTH_CODES.noCurrentUser, "signed out while the call ran");
     this.refreshing?.abandon(abandoned);
     this.identifying?.abandon(abandoned);
     this.refreshing = null;
     this.identifying = null;
-    this.credentials = null;
+    this.#credentials = null;
     this.currentUser.set(null);
     const key = sessionKey(this.config.userPoolClientId);
     let failure: AmplifyError | null = null;
@@ -238,7 +240,7 @@ export class Auth {
   /** Tokens (refreshed when due or forced) and, with an identity pool, AWS credentials. */
   async fetchAuthSession(forceRefresh = false): Promise<AuthSession> {
     await this.ready;
-    let session = this.session;
+    let session = this.#session;
     if (session !== null && (forceRefresh || this.due(session))) session = await this.refresh(forceRefresh);
     const identity = await this.credentialsFor(session, forceRefresh);
     return {
@@ -266,20 +268,18 @@ export class Auth {
 
   private async refreshOnce(force: boolean): Promise<StoredSession> {
     const epoch = this.epoch;
-    const current = this.session;
+    const current = this.#session;
     if (current === null) throw new AmplifyError(AUTH_CODES.noCurrentUser, "no user is signed in");
     // A refresh that ended just before this one began already did the work.
     if (!force && !this.due(current)) return current;
     let tokens: WireTokens;
     try {
       const reply = await this.call(
-        userPoolsRequest(this.config.awsRegion, "InitiateAuth", {
-          AuthFlow: "REFRESH_TOKEN_AUTH",
+        userPoolsRequest(this.config.awsRegion, "GetTokensFromRefreshToken", {
           ClientId: this.config.userPoolClientId,
-          AuthParameters: { REFRESH_TOKEN: current.refreshToken },
+          RefreshToken: current.refreshToken,
         }),
       );
-      if (typeof reply.ChallengeName === "string") throw unsupported(reply.ChallengeName);
       tokens = authenticationResult(reply);
     } catch (thrown) {
       const error = toAmplifyError(thrown);
@@ -309,7 +309,7 @@ export class Auth {
     if (poolId === null) return null;
     if (session === null && !this.config.unauthenticatedIdentitiesEnabled) return null;
     const userId = session?.userId ?? null;
-    const cached = this.credentials;
+    const cached = this.#credentials;
     if (!force && cached !== null && cached.userId === userId) {
       const expires = cached.credentials.expirationUnixMs;
       if (typeof expires === "number" && this.env.clock() < expires - REFRESH_MARGIN_MS) return cached;
@@ -370,7 +370,7 @@ export class Auth {
         expirationUnixMs: Math.trunc(expiration * 1000),
       },
     };
-    if (this.epoch === epoch) this.credentials = fresh;
+    if (this.epoch === epoch) this.#credentials = fresh;
     return fresh;
   }
 
@@ -405,7 +405,7 @@ export class Auth {
   }
 
   private due(session: StoredSession): boolean {
-    return this.env.clock() >= session.expiresAtMs - REFRESH_MARGIN_MS;
+    return this.env.clock() >= session.expiresAtMs - TOKEN_REFRESH_MARGIN_MS;
   }
 
   private serial<T>(work: () => Promise<T>): Promise<T> {
@@ -431,7 +431,7 @@ export class Auth {
       // A sign-out during the write queued its removal behind this one.
       if (this.epoch !== epoch) throw changed();
       this.epoch += 1;
-      this.session = session;
+      this.#session = session;
     });
   }
 
@@ -439,13 +439,13 @@ export class Auth {
   private updateSession(epoch: number, next: (session: StoredSession) => StoredSession): Promise<StoredSession> {
     return this.serial(async () => {
       const changed = () => new AmplifyError(AUTH_CODES.noCurrentUser, "the session changed while the call ran");
-      if (this.epoch !== epoch || this.session === null) throw changed();
-      const updated = next(this.session);
-      // Memory moves on even if the device refuses the write: the stored record
-      // still holds a working refresh token, and failing would discard fresh tokens.
+      if (this.epoch !== epoch || this.#session === null) throw changed();
+      const updated = next(this.#session);
+      // Memory moves on even if the device refuses the write: failing here would discard
+      // tokens Cognito has already issued.
       await this.env.store.set(sessionKey(this.config.userPoolClientId), encodeSession(updated)).catch(() => undefined);
       if (this.epoch !== epoch) throw changed();
-      this.session = updated;
+      this.#session = updated;
       return updated;
     });
   }
