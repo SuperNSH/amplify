@@ -128,8 +128,8 @@ pub struct ListOutput {
 
 /// How long a request may go unanswered, before the time its body needs.
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
-/// A download's size is unknown up front, so it gets a longer deadline.
-const DOWNLOAD_TIMEOUT_MS: u64 = 600_000;
+/// A download's size is unknown, and S3 may take minutes to assemble a multipart upload.
+const LONG_TIMEOUT_MS: u64 = 600_000;
 
 /// Amplify Gen 2 Storage over S3 presigned requests and NSH `fetch`.
 #[derive(Clone)]
@@ -309,7 +309,10 @@ impl AmplifyStorage {
             .await?
             .0
             .complete_multipart(&call.key, upload_id, &etags);
-        let response = wire::ensure_ok(self.fetch(request).await?, &call.key)?;
+        let response = wire::ensure_ok(
+            self.fetch_within(request, LONG_TIMEOUT_MS).await?,
+            &call.key,
+        )?;
         wire::parse_complete(&response.text(), &call.key)
     }
 
@@ -321,7 +324,7 @@ impl AmplifyStorage {
         let mut call = self.prepare(path, bucket, &[Permission::Get]).await?;
         let request = self.signer(&mut call).await?.0.get_object(&call.key);
         let response = wire::ensure_ok(
-            self.fetch_within(request, DOWNLOAD_TIMEOUT_MS).await?,
+            self.fetch_within(request, LONG_TIMEOUT_MS).await?,
             &call.key,
         )?;
         let properties = ObjectProperties::from_headers(&call.key, &response.head.headers);
@@ -522,8 +525,11 @@ fn check_metadata_names(metadata: &BTreeMap<String, String>) -> Result<(), Ampli
 }
 
 /// A body gets 16 bytes a millisecond on top of the request timeout, so a large part is not cut short.
+/// Capped at i32::MAX, the longest delay a JavaScript timer honours; the TSX package caps the same way.
 fn deadline_ms(request_timeout_ms: u64, body_len: usize) -> u64 {
-    request_timeout_ms.saturating_add(body_len as u64 / 16)
+    request_timeout_ms
+        .saturating_add(body_len as u64 / 16)
+        .min(i32::MAX as u64)
 }
 
 fn canceled(key: &str) -> AmplifyError {
@@ -538,5 +544,6 @@ mod tests {
     fn deadlines_give_a_body_sixteen_bytes_a_millisecond() {
         assert_eq!(deadline_ms(30_000, 0), 30_000);
         assert_eq!(deadline_ms(30_000, 5 * 1024 * 1024), 30_000 + 327_680);
+        assert_eq!(deadline_ms(u64::MAX, 0), 2_147_483_647);
     }
 }

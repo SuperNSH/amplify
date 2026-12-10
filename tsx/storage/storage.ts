@@ -125,8 +125,8 @@ export const fetchTransport: StorageTransport = async (request) => {
 
 /** How long a request may go unanswered, before the time its body needs. */
 const REQUEST_TIMEOUT_MS = 30_000;
-/** A download's size is unknown up front, so it gets a longer deadline. */
-const DOWNLOAD_TIMEOUT_MS = 600_000;
+/** A download's size is unknown, and S3 may take minutes to assemble a multipart upload. */
+const LONG_TIMEOUT_MS = 600_000;
 
 /** Amplify Gen 2 Storage over S3 presigned requests and fetch. */
 export class AmplifyStorage {
@@ -227,14 +227,14 @@ export class AmplifyStorage {
     }
     if (cancelled()) throw canceled(call.key);
     const { signer } = await this.signer(call);
-    const response = await this.fetchOk(signer.completeMultipart(call.key, uploadId, etags), call.key);
+    const response = await this.fetchOk(signer.completeMultipart(call.key, uploadId, etags), call.key, LONG_TIMEOUT_MS);
     return parseComplete(utf8Decode(response.body), call.key);
   }
 
   async downloadData(path: string, bucket?: string): Promise<DownloadResult> {
     const call = await this.prepare(path, bucket, ["get"]);
     const { signer } = await this.signer(call);
-    const response = await this.fetchOk(signer.getObject(call.key), call.key, DOWNLOAD_TIMEOUT_MS);
+    const response = await this.fetchOk(signer.getObject(call.key), call.key, LONG_TIMEOUT_MS);
     return { body: response.body, properties: propertiesFromHeaders(call.key, response.headers) };
   }
 
@@ -375,9 +375,12 @@ function checkMetadataNames(metadata: Record<string, string>): void {
   }
 }
 
-/** A body gets 16 bytes a millisecond on top of the request timeout, so a large part is not cut short. */
+/**
+ * A body gets 16 bytes a millisecond on top of the request timeout, so a large part is not cut short.
+ * Capped at 2^31 - 1 ms, the longest delay a JavaScript timer honours; the Rust crate caps the same way.
+ */
 function deadlineMs(requestTimeoutMs: number, bodyLength: number): number {
-  return requestTimeoutMs + Math.floor(bodyLength / 16);
+  return Math.min(requestTimeoutMs + Math.floor(bodyLength / 16), 2_147_483_647);
 }
 
 function canceled(key: string): AmplifyError {

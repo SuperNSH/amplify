@@ -9,6 +9,7 @@ import {
   EventsClient,
   EventsConnection,
   type EventsEvent,
+  type EventsSubscription,
   OPERATION_TIMEOUT_MS,
   buildPublishRequest,
   connectRequest,
@@ -513,6 +514,29 @@ describe("EventsClient over the global WebSocket", () => {
     second.message({ type: "data", id, event: '{"n":1}' });
     first.drop(1006);
     expect(seen).toEqual([{ n: 1 }]);
+    events.close();
+  });
+
+  test("an error handler that unsubscribes another channel silences that one's error", () => {
+    const events = client();
+    const errors: string[] = [];
+    let other: EventsSubscription | undefined;
+    events.subscribe("/default/a", KEY, {
+      next: () => {},
+      error: (error) => {
+        errors.push(`a ${error.code}`);
+        other?.unsubscribe();
+      },
+    });
+    other = events.subscribe("/default/b", KEY, {
+      next: () => {},
+      error: (error) => errors.push(`b ${error.code}`),
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.message({ type: "connection_ack" });
+    socket.drop(1006);
+    expect(errors).toEqual([`a ${EVENTS_CODES.connectionLost}`]);
     events.close();
   });
 

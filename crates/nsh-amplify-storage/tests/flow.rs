@@ -761,6 +761,45 @@ async fn a_request_with_no_answer_times_out() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn completing_a_multipart_upload_gets_the_long_deadline() {
+    // The request timeout is 20 ms; S3 answers the complete call only after 120 ms.
+    let outputs = nsh_amplify_core::from_config(FIXTURE).unwrap();
+    let answers = RefCell::new(VecDeque::from(vec![
+        answer(200, &[], CREATED),
+        answer(200, &[("etag", "\"p1\"")], ""),
+        answer(200, &[("etag", "\"p2\"")], ""),
+        answer(200, &[], COMPLETED),
+    ]));
+    let storage = AmplifyStorage::from_outputs(&outputs)
+        .unwrap()
+        .with_clock(|| NOW)
+        .with_session(|| Box::pin(async { Ok(session(None)) }))
+        .with_request_timeout(Duration::from_millis(20))
+        .with_transport(move |request: HttpRequest| -> SendFuture {
+            let slow = request.method == "POST" && request.url.contains("uploadId=");
+            let next = answers
+                .borrow_mut()
+                .pop_front()
+                .expect("a canned answer for every request");
+            Box::pin(async move {
+                if slow {
+                    nsh_core::prelude::timer(Duration::from_millis(120)).await;
+                }
+                next
+            })
+        });
+    let result = storage
+        .upload_data(
+            "public/big.bin",
+            vec![0; MIN_PART_SIZE * 2],
+            UploadOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.etag.as_deref(), Some("\"final\""));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_hung_abort_does_not_hide_the_part_error() {
     let storage = storage_hanging_on(
         |request: &HttpRequest| request.method == "DELETE",

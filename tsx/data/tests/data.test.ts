@@ -7,6 +7,7 @@ import {
   type Authorization,
   DATA_CODES,
   DataClient,
+  type DataSubscription,
   DEFAULT_CONNECTION_TIMEOUT_MS,
   type RealtimeEvent,
   RealtimeConnection,
@@ -492,6 +493,28 @@ describe("DataClient over the global WebSocket", () => {
     second.unsubscribe();
     expect(socket.frames().filter((frame) => frame.type === "stop").length).toBe(2);
     expect(socket.closedWith).not.toBeNull();
+  });
+
+  test("an error handler that unsubscribes another subscription silences that one's error", () => {
+    const data = client();
+    const a: string[] = [];
+    let other: DataSubscription | undefined;
+    data.subscribe(REQUEST, KEY, {
+      next: () => {},
+      error: (error) => {
+        a.push(`error ${error.code}`);
+        other?.unsubscribe();
+      },
+    });
+    const b = recorder();
+    other = data.subscribe(REQUEST, KEY, b.handlers);
+    const socket = lastSocket();
+    socket.open();
+    socket.message({ type: "connection_ack" });
+    socket.drop(1006);
+    expect(a).toEqual([`error ${DATA_CODES.connectionLost}`]);
+    expect(b.log).toEqual([]);
+    data.close();
   });
 
   test("a dropped socket errors each live subscription exactly once", () => {

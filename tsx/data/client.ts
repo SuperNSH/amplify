@@ -107,7 +107,10 @@ export class DataClient {
     this.run(live, actions);
     return {
       id,
-      unsubscribe: () => this.run(live, live.conn.unsubscribe(id)),
+      unsubscribe: () => {
+        live.handlers.delete(id);
+        this.run(live, live.conn.unsubscribe(id));
+      },
     };
   }
 

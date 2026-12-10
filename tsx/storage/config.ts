@@ -23,13 +23,14 @@ const ENTITY_SUB = "${cognito-identity.amazonaws.com:sub}";
 
 // Unknown actions are skipped so a newer backend cannot break older clients.
 export function bucketFromOutputs(bucket: StorageBucketOutputs): BucketConfig {
-  const paths: Record<string, AccessRules> = {};
+  // Null prototypes: a pattern or role named `__proto__` is data, not the prototype.
+  const paths: Record<string, AccessRules> = Object.create(null);
   for (const [raw, roles] of Object.entries(bucket.paths)) {
     const pattern = raw.split(ENTITY_SUB).join(ENTITY_ID);
-    paths[pattern] ??= {};
+    paths[pattern] ??= Object.create(null);
     for (const [role, actions] of Object.entries(roles)) {
       const target = role === "entityidentity" ? pattern : sharedPattern(pattern);
-      const rules = (paths[target] ??= {});
+      const rules = (paths[target] ??= Object.create(null));
       const granted = new Set<Permission>([...(rules[role] ?? []), ...ORDER.filter((p) => actions.includes(p))]);
       rules[role] = ORDER.filter((p) => granted.has(p));
     }

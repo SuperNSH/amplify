@@ -82,7 +82,13 @@ export class EventsClient {
     const live = this.attach(auth, (conn, now) => conn.subscribe(id, channel, auth, now), (live) =>
       live.channels.set(id, handlers),
     );
-    return { id, unsubscribe: () => this.run(live, live.conn.unsubscribe(id)) };
+    return {
+      id,
+      unsubscribe: () => {
+        live.channels.delete(id);
+        this.run(live, live.conn.unsubscribe(id));
+      },
+    };
   }
 
   // Publishes 1 to 5 events over the socket.

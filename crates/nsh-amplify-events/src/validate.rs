@@ -25,7 +25,7 @@ pub fn validate_id(id: &str) -> Result<(), AmplifyError> {
 }
 
 /// Channels are 1 to 5 `/`-separated segments of 1 to 50 `[A-Za-z0-9-]`, with no edge dash.
-/// A `*` wildcard is allowed only as the last segment, and only when subscribing.
+/// A `*` is allowed only when subscribing, as the last of two or more segments.
 pub fn validate_channel(channel: &str, allow_wildcard: bool) -> Result<(), AmplifyError> {
     let invalid = || {
         AmplifyError::new(

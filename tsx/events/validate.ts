@@ -14,7 +14,7 @@ export function validateId(id: string): void {
 }
 
 // Channels are 1 to 5 `/`-separated segments of 1 to 50 `[A-Za-z0-9-]`, with no edge dash.
-// A `*` wildcard is allowed only as the last segment, and only when subscribing.
+// A `*` is allowed only when subscribing, as the last of two or more segments.
 export function validateChannel(channel: string, allowWildcard: boolean): void {
   const invalid = () =>
     new AmplifyError(

@@ -430,6 +430,14 @@ describe("Gen 2 rules as Amplify writes them", () => {
   });
 });
 
+describe("keys are data", () => {
+  test("a path or role named __proto__ never reaches the prototype", () => {
+    const paths = JSON.parse('{"__proto__":{"guest":["write"]},"p/*":{"constructor":["get"]}}');
+    expect(() => bucketWithPaths(paths)).not.toThrow();
+    expect(({} as Record<string, unknown>).guest).toBeUndefined();
+  });
+});
+
 describe("deadlines, aborts and metadata", () => {
   function hangingStorage(hang: (request: S3Request) => boolean, answers: S3Response[] = []): AmplifyStorage {
     return AmplifyStorage.fromOutputs(fromConfig(FIXTURE))
@@ -453,6 +461,52 @@ describe("deadlines, aborts and metadata", () => {
       hangingStorage((r) => r.method === "POST").uploadData("public/big.bin", new Uint8Array(MIN_PART_SIZE + 1)),
     );
     expect(create.code).toBe("core/timeout");
+  });
+
+  test("completing a multipart upload gets the long deadline", async () => {
+    // The request timeout is 20 ms; S3 answers the complete call only after 120 ms.
+    const answers: S3Response[] = [
+      answer(200, [], CREATED),
+      answer(200, [['etag', '"p1"']]),
+      answer(200, [['etag', '"p2"']]),
+      answer(200, [], COMPLETED),
+    ];
+    const storage = AmplifyStorage.fromOutputs(fromConfig(FIXTURE))
+      .withClock(() => NOW)
+      .withSession(async () => session())
+      .withRequestTimeout(20)
+      .withTransport(async (request) => {
+        if (request.method === "POST" && request.url.includes("uploadId=")) {
+          await new Promise((resolve) => setTimeout(resolve, 120));
+        }
+        const next = answers.shift();
+        if (next === undefined) throw new Error("a canned answer for every request");
+        return next;
+      });
+    const result = await storage.uploadData("public/big.bin", new Uint8Array(MIN_PART_SIZE * 2));
+    expect(result.etag).toBe('"final"');
+  });
+
+  test("a deadline past a JavaScript timer's reach is capped, not fired at once", async () => {
+    // A timer past 2^31 - 1 ms fires after 1 ms, so each 5 ms answer would time out.
+    const answers: S3Response[] = [
+      answer(200, [], CREATED),
+      answer(200, [['etag', '"p1"']]),
+      answer(200, [['etag', '"p2"']]),
+      answer(200, [], COMPLETED),
+    ];
+    const storage = AmplifyStorage.fromOutputs(fromConfig(FIXTURE))
+      .withClock(() => NOW)
+      .withSession(async () => session())
+      .withRequestTimeout(2 ** 40)
+      .withTransport(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const next = answers.shift();
+        if (next === undefined) throw new Error("a canned answer for every request");
+        return next;
+      });
+    const result = await storage.uploadData("public/big.bin", new Uint8Array(MIN_PART_SIZE * 2));
+    expect(result.etag).toBe('"final"');
   });
 
   test("a hung abort does not hide the part's error", async () => {
