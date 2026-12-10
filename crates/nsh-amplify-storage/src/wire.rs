@@ -18,7 +18,8 @@ pub const INVALID_PATH: &str = "storage/invalid-path";
 pub const NO_IDENTITY_ID: &str = "storage/no-identity-id";
 pub const NO_CREDENTIALS: &str = "storage/no-credentials";
 pub const CREDENTIALS_EXPIRED: &str = "storage/credentials-expired";
-/// S3 answered `RequestExpired`: the presigned URL outlived `X-Amz-Expires`; retrying re-signs it.
+/// S3 refused the request's time window: the presigned URL expired, or the device clock
+/// is wrong; retrying re-signs it.
 pub const URL_EXPIRED: &str = "storage/url-expired";
 pub const UNAUTHORIZED: &str = "storage/unauthorized";
 pub const NOT_FOUND: &str = "storage/not-found";
@@ -324,6 +325,7 @@ pub fn url_expiry(
             "expires_in must be between 1 second and 7 days",
         ));
     }
+    let requested = Duration::from_secs(requested.as_secs());
     let Some(expiration) = credentials.expiration_unix_ms else {
         return Ok(requested);
     };
@@ -350,9 +352,16 @@ pub fn ensure_fresh(credentials: &AwsCredentials, unix_ms: i64) -> Result<(), Am
 /// Maps a failed S3 answer to a stable code; the S3 error code rides in `native_code`.
 pub fn map_s3_error(status: u16, body: &str, key: &str) -> AmplifyError {
     let s3_code = xml_text(body, "Code");
+    let message = xml_text(body, "Message").unwrap_or_default();
     let code = match (status, s3_code.as_deref()) {
         (_, Some("ExpiredToken" | "TokenRefreshRequired")) => CREDENTIALS_EXPIRED,
-        (_, Some("RequestExpired")) => URL_EXPIRED,
+        (_, Some("RequestExpired" | "RequestTimeTooSkewed")) => URL_EXPIRED,
+        (_, Some("AccessDenied"))
+            if message.starts_with("Request has expired")
+                || message.starts_with("Request is not yet valid") =>
+        {
+            URL_EXPIRED
+        }
         (_, Some("NoSuchKey" | "NoSuchUpload" | "NoSuchBucket")) | (404, _) => NOT_FOUND,
         (_, Some("AccessDenied" | "InvalidAccessKeyId")) | (401 | 403, _) => UNAUTHORIZED,
         _ => UNKNOWN,
@@ -862,5 +871,34 @@ mod tests {
         );
         assert_eq!(redact_urls("offline"), "offline");
         assert_eq!(redact_url("https://h/p"), "https://h/p");
+    }
+    #[test]
+    fn clock_skew_and_expiry_answers_on_access_denied_are_url_expired() {
+        let body = |code: &str, message: &str| {
+            format!("<Error><Code>{code}</Code><Message>{message}</Message></Error>")
+        };
+        let cases = [
+            ("AccessDenied", "Request has expired"),
+            ("AccessDenied", "Request is not yet valid"),
+            (
+                "RequestTimeTooSkewed",
+                "The difference between the request time and the current time is too large.",
+            ),
+        ];
+        for (code, message) in cases {
+            let error = map_s3_error(403, &body(code, message), "public/a");
+            assert_eq!(error.code, URL_EXPIRED, "{code}: {message}");
+            assert_eq!(error.native_code.as_deref(), Some(code));
+        }
+        let denied = map_s3_error(403, &body("AccessDenied", "Access Denied"), "public/a");
+        assert_eq!(denied.code, UNAUTHORIZED);
+    }
+
+    #[test]
+    fn sub_second_lifetimes_truncate_to_whole_seconds() {
+        assert_eq!(
+            url_expiry(Duration::from_millis(1500), &creds(None), T0).unwrap(),
+            Duration::from_secs(1)
+        );
     }
 }

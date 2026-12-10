@@ -5,7 +5,10 @@ use nsh_amplify_core::{
     error::AmplifyError,
 };
 
-use crate::wire::NO_BUCKET;
+use crate::{paths::ENTITY_ID, wire::NO_BUCKET};
+
+/// What Amplify writes in `amplify_outputs.json` for a backend path's `{entity_id}`.
+const ENTITY_SUB: &str = "${cognito-identity.amazonaws.com:sub}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Permission {
@@ -45,37 +48,48 @@ pub struct BucketConfig {
     pub name: String,
     pub bucket_name: String,
     pub aws_region: String,
+    /// Patterns use `{entity_id}`; an owner pattern holds only `entityidentity` rules.
     pub paths: BTreeMap<String, AccessRules>,
 }
 
 impl BucketConfig {
     // Unknown actions are skipped so a newer backend cannot break older clients.
     pub fn from_outputs(bucket: &StorageBucketOutputs) -> BucketConfig {
-        let paths = bucket
-            .paths
-            .iter()
-            .map(|(pattern, roles)| {
-                let rules = roles
-                    .iter()
-                    .map(|(role, actions)| {
-                        let mut list: Vec<Permission> = actions
-                            .iter()
-                            .filter_map(|a| Permission::parse(a))
-                            .collect();
-                        list.sort();
-                        list.dedup();
-                        (role.clone(), list)
-                    })
-                    .collect();
-                (pattern.clone(), rules)
-            })
-            .collect();
+        let mut paths: BTreeMap<String, AccessRules> = BTreeMap::new();
+        for (raw, roles) in &bucket.paths {
+            let pattern = raw.replace(ENTITY_SUB, ENTITY_ID);
+            paths.entry(pattern.clone()).or_default();
+            for (role, actions) in roles {
+                let target = if role == "entityidentity" {
+                    pattern.clone()
+                } else {
+                    shared_pattern(&pattern)
+                };
+                let granted = paths
+                    .entry(target)
+                    .or_default()
+                    .entry(role.clone())
+                    .or_default();
+                granted.extend(actions.iter().filter_map(|a| Permission::parse(a)));
+                granted.sort();
+                granted.dedup();
+            }
+        }
         BucketConfig {
             name: bucket.name.clone(),
             bucket_name: bucket.bucket_name.clone(),
             aws_region: bucket.aws_region.clone(),
             paths,
         }
+    }
+}
+
+// Amplify gives role rules on an owner path to every owner's prefix: `p/{entity_id}/*` becomes `p/*`.
+fn shared_pattern(pattern: &str) -> String {
+    let shared = pattern.replace(ENTITY_ID, "*");
+    match shared.strip_suffix("/*/*") {
+        Some(parent) if pattern.contains(ENTITY_ID) => format!("{parent}/*"),
+        _ => shared,
     }
 }
 
@@ -166,5 +180,11 @@ mod tests {
             config.paths["p/*"]["guest"],
             vec![Permission::Get, Permission::List]
         );
+    }
+
+    #[test]
+    fn a_shared_rule_on_an_owner_pattern_moves_to_the_parent_prefix() {
+        assert_eq!(shared_pattern("media/{entity_id}/*"), "media/*");
+        assert_eq!(shared_pattern("public/*"), "public/*");
     }
 }

@@ -69,11 +69,13 @@
               "delete"
             ]
           },
-          "protected/{entity_id}/*": {
+          "protected/*": {
             "authenticated": [
               "get",
               "list"
-            ],
+            ]
+          },
+          "protected/${cognito-identity.amazonaws.com:sub}/*": {
             "entityidentity": [
               "get",
               "list",
@@ -81,7 +83,7 @@
               "delete"
             ]
           },
-          "private/{entity_id}/*": {
+          "private/${cognito-identity.amazonaws.com:sub}/*": {
             "entityidentity": [
               "get",
               "list",

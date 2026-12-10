@@ -2,7 +2,8 @@ use std::{cell::Cell, collections::BTreeMap, future::Future, pin::Pin, rc::Rc, t
 
 use nsh_amplify_core::{
     config::{AmplifyOutputs, StorageOutputs},
-    error::AmplifyError,
+    error::{AmplifyError, INVALID_ARGUMENT},
+    transport::with_timeout,
 };
 use nsh_core::{element::HttpResponse, platform::HttpRequest};
 
@@ -125,6 +126,11 @@ pub struct ListOutput {
     pub next_token: Option<String>,
 }
 
+/// How long a request may go unanswered, before the time its body needs.
+const REQUEST_TIMEOUT_MS: u64 = 30_000;
+/// A download's size is unknown up front, so it gets a longer deadline.
+const DOWNLOAD_TIMEOUT_MS: u64 = 600_000;
+
 /// Amplify Gen 2 Storage over S3 presigned requests and NSH `fetch`.
 #[derive(Clone)]
 pub struct AmplifyStorage {
@@ -132,6 +138,7 @@ pub struct AmplifyStorage {
     session: Option<Rc<dyn Fn() -> SessionFuture>>,
     send: Rc<dyn Fn(HttpRequest) -> SendFuture>,
     clock: Rc<dyn Fn() -> i64>,
+    request_timeout_ms: u64,
 }
 
 struct Call {
@@ -149,6 +156,7 @@ impl AmplifyStorage {
             session: None,
             send: Rc::new(|request| Box::pin(nsh_amplify_core::transport::send(request))),
             clock: Rc::new(nsh_amplify_core::transport::now_unix_ms),
+            request_timeout_ms: REQUEST_TIMEOUT_MS,
         }
     }
 
@@ -171,6 +179,12 @@ impl AmplifyStorage {
         self
     }
 
+    /// How long a request may go unanswered, before the time its body needs; the default is 30 seconds.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> AmplifyStorage {
+        self.request_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
     /// Fails with `storage/no-bucket` when the outputs have no storage section.
     pub fn from_outputs(outputs: &AmplifyOutputs) -> Result<AmplifyStorage, AmplifyError> {
         config::storage_outputs(outputs).map(AmplifyStorage::new)
@@ -186,6 +200,7 @@ impl AmplifyStorage {
         data: Vec<u8>,
         options: UploadOptions,
     ) -> Result<UploadResult, AmplifyError> {
+        check_metadata_names(&options.metadata)?;
         let mut call = self
             .prepare(path, options.bucket.as_deref(), &[Permission::Write])
             .await?;
@@ -244,7 +259,7 @@ impl AmplifyStorage {
                 size: total,
             }),
             Err(error) => {
-                // Best effort: a failed abort leaves parts S3's lifecycle rules expire.
+                // Best effort: the upload's own error matters more than a failed abort.
                 if let Ok((signer, _)) = self.signer(&mut call).await {
                     let _ = self
                         .fetch(signer.abort_multipart(&call.key, &upload_id))
@@ -305,7 +320,10 @@ impl AmplifyStorage {
     ) -> Result<DownloadResult, AmplifyError> {
         let mut call = self.prepare(path, bucket, &[Permission::Get]).await?;
         let request = self.signer(&mut call).await?.0.get_object(&call.key);
-        let response = wire::ensure_ok(self.fetch(request).await?, &call.key)?;
+        let response = wire::ensure_ok(
+            self.fetch_within(request, DOWNLOAD_TIMEOUT_MS).await?,
+            &call.key,
+        )?;
         let properties = ObjectProperties::from_headers(&call.key, &response.head.headers);
         Ok(DownloadResult {
             body: response.body,
@@ -313,7 +331,7 @@ impl AmplifyStorage {
         })
     }
 
-    /// Amplify grants `getProperties` through `list` (and `read`); `get` is accepted too.
+    /// Amplify documents `getProperties` under `list`, but S3 itself needs `s3:GetObject` for HEAD.
     pub async fn get_properties(
         &self,
         path: &str,
@@ -452,11 +470,22 @@ impl AmplifyStorage {
     }
 
     async fn fetch(&self, request: S3Request) -> Result<HttpResponse, AmplifyError> {
+        let timeout_ms = deadline_ms(self.request_timeout_ms, request.body.len());
+        self.fetch_within(request, timeout_ms).await
+    }
+
+    async fn fetch_within(
+        &self,
+        request: S3Request,
+        timeout_ms: u64,
+    ) -> Result<HttpResponse, AmplifyError> {
         // A runtime error can quote the presigned URL, whose query carries the session token.
-        (self.send)(request.into_http()).await.map_err(|mut error| {
-            error.message = redact_urls(&error.message);
-            error
-        })
+        with_timeout((self.send)(request.into_http()), timeout_ms)
+            .await
+            .map_err(|mut error| {
+                error.message = redact_urls(&error.message);
+                error
+            })
     }
 }
 
@@ -476,6 +505,38 @@ fn check_any(
     Err(denied.expect("every call names at least one action"))
 }
 
+/// Two keys that differ only by case sign one header twice, which S3 refuses.
+fn check_metadata_names(metadata: &BTreeMap<String, String>) -> Result<(), AmplifyError> {
+    let mut names: Vec<String> = metadata
+        .keys()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    names.sort();
+    if names.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(AmplifyError::new(
+            INVALID_ARGUMENT,
+            "two metadata keys differ only by case",
+        ));
+    }
+    Ok(())
+}
+
+/// A body gets 16 bytes a millisecond on top of the request timeout, so a large part is not cut short.
+fn deadline_ms(request_timeout_ms: u64, body_len: usize) -> u64 {
+    request_timeout_ms.saturating_add(body_len as u64 / 16)
+}
+
 fn canceled(key: &str) -> AmplifyError {
     AmplifyError::new(CANCELED, format!("the upload of {key} was canceled"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadlines_give_a_body_sixteen_bytes_a_millisecond() {
+        assert_eq!(deadline_ms(30_000, 0), 30_000);
+        assert_eq!(deadline_ms(30_000, 5 * 1024 * 1024), 30_000 + 327_680);
+    }
 }

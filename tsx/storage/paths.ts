@@ -76,21 +76,25 @@ function matchPattern(pattern: string, key: string): string | null | undefined {
 export function checkAccess(bucket: BucketConfig, session: StorageSession, key: string, action: Permission): void {
   const patterns = Object.keys(bucket.paths).sort();
   if (patterns.length === 0) return;
-  let best: { len: number; rules: AccessRules; entity: string | null } | null = null;
+  const granted = new Set<Permission>();
+  let shared: { len: number; rules: AccessRules } | null = null;
+  let covered = false;
   for (const pattern of patterns) {
     const entity = matchPattern(pattern, key);
-    const len = stripStar(pattern).length;
-    if (entity !== undefined && (best === null || len >= best.len)) {
-      best = { len, rules: bucket.paths[pattern], entity };
+    if (entity === undefined) continue;
+    covered = true;
+    if (entity === null) {
+      const len = stripStar(pattern).length;
+      if (shared === null || len >= shared.len) shared = { len, rules: bucket.paths[pattern] };
+    } else if (session.authenticated && session.identityId === entity) {
+      // The owner rule adds to its parent path's rules; Amplify never denies the parent under it.
+      (bucket.paths[pattern]["entityidentity"] ?? []).forEach((p) => granted.add(p));
     }
   }
-  if (best === null) {
+  if (!covered) {
     throw new AmplifyError(UNAUTHORIZED, `no storage path in ${bucket.name} covers ${key}`);
   }
-  const granted = grantsOf(best.rules, session);
-  if (best.entity !== null && session.authenticated && session.identityId === best.entity) {
-    (best.rules["entityidentity"] ?? []).forEach((p) => granted.add(p));
-  }
+  if (shared !== null) grantsOf(shared.rules, session).forEach((p) => granted.add(p));
   if (!granted.has(action)) {
     throw new AmplifyError(UNAUTHORIZED, `this session may not ${action} ${key}`);
   }
@@ -107,19 +111,14 @@ export function locations(bucket: BucketConfig, session: StorageSession): Locati
   for (const pattern of Object.keys(bucket.paths).sort()) {
     const rules = bucket.paths[pattern];
     const prefix = stripStar(pattern);
-    const shared = grantsOf(rules, session);
-    const at = prefix.indexOf(ENTITY_ID);
-    if (at < 0) {
-      push(prefix, shared);
+    if (!prefix.includes(ENTITY_ID)) {
+      push(prefix, grantsOf(rules, session));
       continue;
     }
     const owner = rules["entityidentity"];
     if (session.authenticated && session.identityId !== null && owner) {
-      const own = new Set(shared);
-      owner.forEach((p) => own.add(p));
-      push(prefix.split(ENTITY_ID).join(session.identityId), own);
+      push(prefix.split(ENTITY_ID).join(session.identityId), new Set(owner));
     }
-    push(prefix.slice(0, at), shared);
   }
   return out;
 }

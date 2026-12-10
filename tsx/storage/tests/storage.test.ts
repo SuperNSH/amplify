@@ -338,3 +338,152 @@ describe("AmplifyStorage", () => {
     expect(sent).toEqual([]);
   });
 });
+
+function bucketWithPaths(paths: Record<string, Record<string, string[]>>): BucketConfig {
+  const text = JSON.stringify({
+    version: "1.5",
+    storage: {
+      aws_region: "us-east-1",
+      bucket_name: "b",
+      buckets: [{ name: "media", bucket_name: "b", aws_region: "us-east-1", paths }],
+    },
+  });
+  return bucket(storageOutputs(fromConfig(text)));
+}
+
+function allowed(config: BucketConfig, who: StorageSession, key: string, action: Permission): boolean {
+  try {
+    checkAccess(config, who, key, action);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe("Gen 2 rules as Amplify writes them", () => {
+  test("owners write their protected prefix, others only read it, guests reach neither", () => {
+    const b = media();
+    const mine = `protected/${ME}/a.txt`;
+    const theirs = `protected/${OTHER}/a.txt`;
+    for (const action of ["get", "list", "write", "delete"] as Permission[]) {
+      checkAccess(b, session(), mine, action);
+    }
+    checkAccess(b, session(), theirs, "get");
+    expect(codeOf(() => checkAccess(b, session(), theirs, "write"))).toBe(UNAUTHORIZED);
+    expect(allowed(b, guest, mine, "get")).toBe(false);
+    expect(allowed(b, guest, mine, "write")).toBe(false);
+  });
+
+  test("a hand-written owner pattern grants exactly what the backend shape does", () => {
+    const hand = bucketWithPaths({
+      "protected/{entity_id}/*": { authenticated: ["get", "list"], entityidentity: ["get", "list", "write", "delete"] },
+    });
+    const real = bucketWithPaths({
+      "protected/*": { authenticated: ["get", "list"] },
+      "protected/${cognito-identity.amazonaws.com:sub}/*": { entityidentity: ["get", "list", "write", "delete"] },
+    });
+    expect(hand.paths).toEqual(real.paths);
+    const keys = [`protected/${ME}/a.txt`, `protected/${OTHER}/a.txt`, "protected/x"];
+    const who = [session(), { ...session(null), authenticated: false }, { ...session(), identityId: null }, session(null, ["admin"])];
+    const actions: Permission[] = ["get", "list", "write", "delete"];
+    for (const s of who) {
+      for (const key of keys) {
+        for (const action of actions) {
+          expect(allowed(hand, s, key, action)).toBe(allowed(real, s, key, action));
+        }
+      }
+    }
+  });
+
+  test("a role rule on an owner pattern lands on the parent prefix", () => {
+    const config = bucketWithPaths({ "media/{entity_id}/*": { authenticated: ["get"], entityidentity: ["get"] } });
+    expect(Object.keys(config.paths).sort()).toEqual(["media/*", "media/{entity_id}/*"]);
+    expect(config.paths["media/*"]).toEqual({ authenticated: ["get"] });
+  });
+
+  test("sub-second lifetimes truncate to whole seconds", () => {
+    expect(urlExpiry(1.5, session(null).credentials, T0)).toBe(1);
+  });
+
+  test("S3 clock and expiry answers on AccessDenied are url-expired; other denials are not", () => {
+    const body = (code: string, message: string) => `<Error><Code>${code}</Code><Message>${message}</Message></Error>`;
+    for (const [code, message] of [
+      ["AccessDenied", "Request has expired"],
+      ["AccessDenied", "Request is not yet valid"],
+      ["RequestTimeTooSkewed", "The difference between the request time and the current time is too large."],
+    ]) {
+      const error = mapS3Error(403, body(code, message), "public/a");
+      expect([error.code, error.nativeCode]).toEqual([URL_EXPIRED, code]);
+    }
+    expect(mapS3Error(403, body("AccessDenied", "Access Denied"), "public/a").code).toBe(UNAUTHORIZED);
+  });
+
+  test("the signer does not print its credentials", () => {
+    const signer = new S3Signer(
+      { name: "media", bucketName: "b", awsRegion: "us-east-1", paths: {} },
+      session().credentials,
+      T0,
+    );
+    const printed = JSON.stringify(signer);
+    expect(printed).not.toContain("synthetic-secret");
+    expect(printed).not.toContain("synthetic-token");
+  });
+});
+
+describe("deadlines, aborts and metadata", () => {
+  function hangingStorage(hang: (request: S3Request) => boolean, answers: S3Response[] = []): AmplifyStorage {
+    return AmplifyStorage.fromOutputs(fromConfig(FIXTURE))
+      .withClock(() => NOW)
+      .withSession(async () => session())
+      .withRequestTimeout(20)
+      .withTransport((request) => {
+        if (hang(request)) return new Promise<S3Response>(() => {});
+        const next = answers.shift();
+        if (next === undefined) throw new Error("a canned answer for every request");
+        return Promise.resolve(next);
+      });
+  }
+
+  test("a request with no answer times out, for a single put, a list and a multipart create", async () => {
+    const put = await rejection(hangingStorage(() => true).uploadData("public/a", new Uint8Array(1)));
+    expect(put.code).toBe("core/timeout");
+    const list = await rejection(hangingStorage((r) => r.method === "GET").list("public/"));
+    expect(list.code).toBe("core/timeout");
+    const create = await rejection(
+      hangingStorage((r) => r.method === "POST").uploadData("public/big.bin", new Uint8Array(MIN_PART_SIZE + 1)),
+    );
+    expect(create.code).toBe("core/timeout");
+  });
+
+  test("a hung abort does not hide the part's error", async () => {
+    const storage = hangingStorage((r) => r.method === "DELETE", [
+      answer(200, [], CREATED),
+      answer(500, [], "<Error><Code>InternalError</Code></Error>"),
+    ]);
+    const error = await rejection(storage.uploadData("public/big.bin", new Uint8Array(MIN_PART_SIZE + 1)));
+    expect([error.code, error.nativeCode]).toEqual([UNKNOWN, "InternalError"]);
+  });
+
+  test("a failed abort does not mask the part's error", async () => {
+    const { storage, answers } = stubbed();
+    storage.withSession(async () => session());
+    answers.push(
+      answer(200, [], CREATED),
+      answer(200, [['etag', '"p1"']]),
+      answer(500, [], "<Error><Code>InternalError</Code></Error>"),
+      answer(403, [], "<Error><Code>AccessDenied</Code></Error>"),
+    );
+    const error = await rejection(storage.uploadData("public/big.bin", new Uint8Array(MIN_PART_SIZE * 2)));
+    expect([error.code, error.nativeCode]).toEqual([UNKNOWN, "InternalError"]);
+  });
+
+  test("metadata keys that differ only by case are refused before any request", async () => {
+    const { storage, sent } = stubbed();
+    storage.withSession(async () => session());
+    const error = await rejection(
+      storage.uploadData("public/a", new Uint8Array(1), { metadata: { Owner: "a", owner: "b" } }),
+    );
+    expect(error.code).toBe("core/invalid-argument");
+    expect(sent).toEqual([]);
+  });
+});

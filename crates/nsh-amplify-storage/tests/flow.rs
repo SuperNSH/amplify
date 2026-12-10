@@ -8,8 +8,8 @@ use std::{
 use nsh_amplify_core::{error::AmplifyError, sigv4::AwsCredentials};
 use nsh_amplify_storage::{
     AmplifyStorage, CANCELED, CREDENTIALS_EXPIRED, CancelToken, GetUrlOptions, ListOptions,
-    MIN_PART_SIZE, NO_CREDENTIALS, NOT_FOUND, REQUEST_EXPIRES, StorageSession, TransferProgress,
-    UNAUTHORIZED, UNKNOWN, URL_EXPIRED, UploadOptions,
+    MIN_PART_SIZE, NO_CREDENTIALS, NOT_FOUND, REQUEST_EXPIRES, SendFuture, StorageSession,
+    TransferProgress, UNAUTHORIZED, UNKNOWN, URL_EXPIRED, UploadOptions,
 };
 use nsh_core::{
     element::HttpResponse,
@@ -706,4 +706,176 @@ async fn results_debug_without_the_url_query_or_the_file() {
     let printed = format!("{download:?}");
     assert!(!printed.contains("private file bytes") && !printed.contains("112, 114"));
     assert!(printed.contains("body_len: 18"));
+}
+
+/// Never answers the requests `hang` picks; the rest take `answers` in order.
+fn storage_hanging_on(
+    hang: fn(&HttpRequest) -> bool,
+    answers: Vec<Result<HttpResponse, AmplifyError>>,
+) -> AmplifyStorage {
+    let outputs = nsh_amplify_core::from_config(FIXTURE).unwrap();
+    let answers = RefCell::new(VecDeque::from(answers));
+    AmplifyStorage::from_outputs(&outputs)
+        .unwrap()
+        .with_clock(|| NOW)
+        .with_session(|| Box::pin(async { Ok(session(None)) }))
+        .with_request_timeout(Duration::from_millis(20))
+        .with_transport(move |request: HttpRequest| -> SendFuture {
+            if hang(&request) {
+                return Box::pin(std::future::pending::<Result<HttpResponse, AmplifyError>>());
+            }
+            let next = answers
+                .borrow_mut()
+                .pop_front()
+                .expect("a canned answer for every request");
+            Box::pin(async move { next })
+        })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_with_no_answer_times_out() {
+    let storage = storage_hanging_on(|request: &HttpRequest| request.method == "POST", vec![]);
+    let error = storage
+        .upload_data(
+            "public/big.bin",
+            vec![0; MIN_PART_SIZE + 1],
+            UploadOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "core/timeout");
+
+    let storage = storage_hanging_on(|request: &HttpRequest| request.method == "GET", vec![]);
+    let error = storage
+        .list("public/", ListOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "core/timeout");
+
+    let storage = storage_hanging_on(|request: &HttpRequest| request.method == "PUT", vec![]);
+    let error = storage
+        .upload_data("public/a", vec![1], UploadOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "core/timeout");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_hung_abort_does_not_hide_the_part_error() {
+    let storage = storage_hanging_on(
+        |request: &HttpRequest| request.method == "DELETE",
+        vec![
+            answer(200, &[], CREATED),
+            answer(500, &[], "<Error><Code>InternalError</Code></Error>"),
+        ],
+    );
+    let error = storage
+        .upload_data(
+            "public/big.bin",
+            vec![0; MIN_PART_SIZE + 1],
+            UploadOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, UNKNOWN);
+    assert_eq!(error.native_code.as_deref(), Some("InternalError"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_abort_does_not_mask_the_part_error() {
+    let (storage, stub) = storage();
+    queue(
+        &stub,
+        vec![
+            answer(200, &[], CREATED),
+            answer(200, &[("etag", "\"p1\"")], ""),
+            answer(500, &[], "<Error><Code>InternalError</Code></Error>"),
+            answer(403, &[], "<Error><Code>AccessDenied</Code></Error>"),
+        ],
+    );
+    let error = storage
+        .upload_data(
+            "public/big.bin",
+            vec![0; MIN_PART_SIZE * 2],
+            UploadOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, UNKNOWN);
+    assert_eq!(error.native_code.as_deref(), Some("InternalError"));
+    assert_eq!(stub.sent.borrow().last().unwrap().method, "DELETE");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn metadata_keys_differing_only_by_case_are_refused_before_any_request() {
+    let (storage, stub) = storage();
+    let options = UploadOptions {
+        metadata: [
+            ("Owner".to_owned(), "a".to_owned()),
+            ("owner".to_owned(), "b".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        ..UploadOptions::default()
+    };
+    let error = storage
+        .upload_data("public/a", vec![1], options)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "core/invalid-argument");
+    assert!(stub.sent.borrow().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn clock_skew_on_a_presigned_request_is_url_expired() {
+    let (storage, stub) = storage();
+    queue(
+        &stub,
+        vec![answer(
+            403,
+            &[],
+            "<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>",
+        )],
+    );
+    let error = storage.remove("public/a", None).await.unwrap_err();
+    assert_eq!(error.code, URL_EXPIRED);
+    assert_eq!(error.native_code.as_deref(), Some("AccessDenied"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_owner_writes_their_protected_prefix_and_no_one_elses() {
+    let (storage, stub) = storage();
+    queue(&stub, vec![answer(200, &[("ETag", "\"e1\"")], "")]);
+    storage
+        .upload_data(
+            "protected/{entity_id}/a.txt",
+            b"x".to_vec(),
+            UploadOptions::default(),
+        )
+        .await
+        .unwrap();
+    let theirs = "protected/us-east-1:22222222-2222-4222-8222-222222222222/a.txt";
+    let error = storage
+        .upload_data(theirs, b"x".to_vec(), UploadOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, UNAUTHORIZED);
+    assert_eq!(stub.sent.borrow().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_guest_cannot_write_a_protected_prefix() {
+    let mut guest = session(Some(NOW + 3_600_000));
+    guest.authenticated = false;
+    let (storage, stub) = storage_with(Some(guest));
+    let error = storage
+        .upload_data(
+            "protected/{entity_id}/a.txt",
+            b"x".to_vec(),
+            UploadOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, UNAUTHORIZED);
+    assert!(stub.sent.borrow().is_empty());
 }

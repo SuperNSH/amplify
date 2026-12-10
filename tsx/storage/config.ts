@@ -1,5 +1,6 @@
 import { AmplifyError } from "../core/error";
 import { storageBucket, type AmplifyOutputs, type StorageBucketOutputs, type StorageOutputs } from "../core/config";
+import { ENTITY_ID } from "./paths";
 import { NO_BUCKET } from "./wire";
 
 export type Permission = "get" | "list" | "write" | "delete";
@@ -13,20 +14,35 @@ export interface BucketConfig {
   name: string;
   bucketName: string;
   awsRegion: string;
+  /** Patterns use {entity_id}; an owner pattern holds only entityidentity rules. */
   paths: Record<string, AccessRules>;
 }
+
+// What Amplify writes in amplify_outputs.json for a backend path's {entity_id}.
+const ENTITY_SUB = "${cognito-identity.amazonaws.com:sub}";
 
 // Unknown actions are skipped so a newer backend cannot break older clients.
 export function bucketFromOutputs(bucket: StorageBucketOutputs): BucketConfig {
   const paths: Record<string, AccessRules> = {};
-  for (const [pattern, roles] of Object.entries(bucket.paths)) {
-    const rules: AccessRules = {};
+  for (const [raw, roles] of Object.entries(bucket.paths)) {
+    const pattern = raw.split(ENTITY_SUB).join(ENTITY_ID);
+    paths[pattern] ??= {};
     for (const [role, actions] of Object.entries(roles)) {
-      rules[role] = ORDER.filter((permission) => actions.includes(permission));
+      const target = role === "entityidentity" ? pattern : sharedPattern(pattern);
+      const rules = (paths[target] ??= {});
+      const granted = new Set<Permission>([...(rules[role] ?? []), ...ORDER.filter((p) => actions.includes(p))]);
+      rules[role] = ORDER.filter((p) => granted.has(p));
     }
-    paths[pattern] = rules;
   }
   return { name: bucket.name, bucketName: bucket.bucketName, awsRegion: bucket.awsRegion, paths };
+}
+
+// Amplify gives role rules on an owner path to every owner's prefix: `p/{entity_id}/*` becomes `p/*`.
+function sharedPattern(pattern: string): string {
+  const shared = pattern.split(ENTITY_ID).join("*");
+  return pattern.includes(ENTITY_ID) && shared.endsWith("/*/*")
+    ? `${shared.slice(0, -"/*/*".length)}/*`
+    : shared;
 }
 
 /** The default bucket for undefined, else the one with that friendly or S3 name. */

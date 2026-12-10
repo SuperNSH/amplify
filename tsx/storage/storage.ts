@@ -1,7 +1,7 @@
 import { utf8Decode } from "../core/bytes";
 import type { AmplifyOutputs, StorageOutputs } from "../core/config";
-import { AmplifyError, toAmplifyError } from "../core/error";
-import { checkHeaders, nowUnixMs } from "../core/transport";
+import { AmplifyError, CORE_CODES, toAmplifyError } from "../core/error";
+import { checkHeaders, nowUnixMs, withTimeout } from "../core/transport";
 import { bucket as bucketConfig, storageOutputs, type BucketConfig, type Permission } from "./config";
 import { checkAccess, locations, resolvePath, type Location, type StorageSession } from "./paths";
 import {
@@ -123,12 +123,18 @@ export const fetchTransport: StorageTransport = async (request) => {
   }
 };
 
+/** How long a request may go unanswered, before the time its body needs. */
+const REQUEST_TIMEOUT_MS = 30_000;
+/** A download's size is unknown up front, so it gets a longer deadline. */
+const DOWNLOAD_TIMEOUT_MS = 600_000;
+
 /** Amplify Gen 2 Storage over S3 presigned requests and fetch. */
 export class AmplifyStorage {
   readonly outputs: StorageOutputs;
   private session: SessionProvider | null = null;
   private send: StorageTransport = fetchTransport;
   private clock: () => number = nowUnixMs;
+  private requestTimeoutMs = REQUEST_TIMEOUT_MS;
 
   constructor(outputs: StorageOutputs) {
     this.outputs = outputs;
@@ -155,7 +161,14 @@ export class AmplifyStorage {
     return this;
   }
 
+  /** How long a request may go unanswered, before the time its body needs; the default is 30 seconds. */
+  withRequestTimeout(ms: number): AmplifyStorage {
+    this.requestTimeoutMs = ms;
+    return this;
+  }
+
   async uploadData(path: string, data: Uint8Array, options: UploadOptions = {}): Promise<UploadResult> {
+    checkMetadataNames(options.metadata ?? {});
     const call = await this.prepare(path, options.bucket, ["write"]);
     const total = data.length;
     const contentType = options.contentType ?? "application/octet-stream";
@@ -178,7 +191,7 @@ export class AmplifyStorage {
       const etag = await this.uploadParts(call, uploadId, data, cancelled, progress);
       return { path: call.key, etag, size: total };
     } catch (error) {
-      // Best effort: a failed abort leaves parts S3's lifecycle rules expire.
+      // Best effort: the upload's own error matters more than a failed abort.
       await this.signer(call)
         .then(({ signer }) => this.fetch(signer.abortMultipart(call.key, uploadId)))
         .catch(() => undefined);
@@ -221,11 +234,11 @@ export class AmplifyStorage {
   async downloadData(path: string, bucket?: string): Promise<DownloadResult> {
     const call = await this.prepare(path, bucket, ["get"]);
     const { signer } = await this.signer(call);
-    const response = await this.fetchOk(signer.getObject(call.key), call.key);
+    const response = await this.fetchOk(signer.getObject(call.key), call.key, DOWNLOAD_TIMEOUT_MS);
     return { body: response.body, properties: propertiesFromHeaders(call.key, response.headers) };
   }
 
-  /** Amplify grants getProperties through list (and read); get is accepted too. */
+  /** Amplify documents getProperties under list, but S3 itself needs s3:GetObject for HEAD. */
   async getProperties(path: string, bucket?: string): Promise<ObjectProperties> {
     const call = await this.prepare(path, bucket, ["list", "get"]);
     return this.head(call);
@@ -310,9 +323,12 @@ export class AmplifyStorage {
     return { signer: new S3Signer(call.config, call.session.credentials, now), now };
   }
 
-  private async fetch(request: S3Request): Promise<S3Response> {
+  private async fetch(
+    request: S3Request,
+    timeoutMs = deadlineMs(this.requestTimeoutMs, request.body?.length ?? 0),
+  ): Promise<S3Response> {
     try {
-      return await this.send(request);
+      return await withTimeout(this.send(request), timeoutMs);
     } catch (thrown) {
       // A runtime error can quote the presigned URL, whose query carries the session token.
       const error = toAmplifyError(thrown);
@@ -322,8 +338,8 @@ export class AmplifyStorage {
     }
   }
 
-  private async fetchOk(request: S3Request, key: string): Promise<S3Response> {
-    const response = await this.fetch(request);
+  private async fetchOk(request: S3Request, key: string, timeoutMs?: number): Promise<S3Response> {
+    const response = await this.fetch(request, timeoutMs);
     if (response.status >= 200 && response.status < 300) return response;
     throw mapS3Error(response.status, utf8Decode(response.body), key);
   }
@@ -349,6 +365,19 @@ function checkAny(config: BucketConfig, session: StorageSession, key: string, ac
 
 function header(response: S3Response, name: string): string | null {
   return response.headers.find(([key]) => key.toLowerCase() === name)?.[1] ?? null;
+}
+
+/** Two keys that differ only by case sign one header twice, which S3 refuses. */
+function checkMetadataNames(metadata: Record<string, string>): void {
+  const names = Object.keys(metadata).map((name) => name.toLowerCase());
+  if (new Set(names).size !== names.length) {
+    throw new AmplifyError(CORE_CODES.invalidArgument, "two metadata keys differ only by case");
+  }
+}
+
+/** A body gets 16 bytes a millisecond on top of the request timeout, so a large part is not cut short. */
+function deadlineMs(requestTimeoutMs: number, bodyLength: number): number {
+  return requestTimeoutMs + Math.floor(bodyLength / 16);
 }
 
 function canceled(key: string): AmplifyError {

@@ -72,25 +72,35 @@ pub fn check_access(
     if bucket.paths.is_empty() {
         return Ok(());
     }
-    let matched = bucket
-        .paths
-        .iter()
-        .filter_map(|(pattern, rules)| {
-            match_pattern(pattern, key).map(|entity| (literal_len(pattern), rules, entity))
-        })
-        .max_by_key(|(len, _, _)| *len);
-    let Some((_, rules, entity)) = matched else {
+    let mut shared: Option<(usize, &AccessRules)> = None;
+    let mut granted = BTreeSet::new();
+    let mut covered = false;
+    for (pattern, rules) in &bucket.paths {
+        match match_pattern(pattern, key) {
+            None => continue,
+            Some(None) => {
+                let len = literal_len(pattern);
+                if shared.is_none_or(|(longest, _)| len >= longest) {
+                    shared = Some((len, rules));
+                }
+            }
+            // The owner rule adds to its parent path's rules; Amplify never denies the parent under it.
+            Some(Some(entity)) => {
+                if session.authenticated && session.identity_id.as_deref() == Some(entity) {
+                    granted.extend(rules.get("entityidentity").into_iter().flatten().copied());
+                }
+            }
+        }
+        covered = true;
+    }
+    if !covered {
         return Err(AmplifyError::new(
             UNAUTHORIZED,
             format!("no storage path in {} covers {key}", bucket.name),
         ));
-    };
-    let mut granted = role_permissions(rules, session);
-    if let Some(entity) = entity
-        && session.authenticated
-        && session.identity_id.as_deref() == Some(entity)
-    {
-        granted.extend(rules.get("entityidentity").into_iter().flatten().copied());
+    }
+    if let Some((_, rules)) = shared {
+        granted.extend(role_permissions(rules, session));
     }
     if granted.contains(&action) {
         Ok(())
@@ -107,26 +117,27 @@ pub fn locations(bucket: &BucketConfig, session: &StorageSession) -> Vec<Locatio
     let mut out = Vec::new();
     for (pattern, rules) in &bucket.paths {
         let prefix = pattern.strip_suffix('*').unwrap_or(pattern);
-        let shared = role_permissions(rules, session);
-        match prefix.split_once(ENTITY_ID) {
-            Some((before, _)) => {
-                if let (true, Some(identity_id), Some(owner)) = (
-                    session.authenticated,
-                    session.identity_id.as_deref(),
-                    rules.get("entityidentity"),
-                ) {
-                    let mut own = shared.clone();
-                    own.extend(owner.iter().copied());
-                    push(
-                        &mut out,
-                        bucket,
-                        prefix.replace(ENTITY_ID, identity_id),
-                        own,
-                    );
-                }
-                push(&mut out, bucket, before.to_owned(), shared);
+        if prefix.contains(ENTITY_ID) {
+            if let (true, Some(identity_id), Some(owner)) = (
+                session.authenticated,
+                session.identity_id.as_deref(),
+                rules.get("entityidentity"),
+            ) {
+                let own = owner.iter().copied().collect();
+                push(
+                    &mut out,
+                    bucket,
+                    prefix.replace(ENTITY_ID, identity_id),
+                    own,
+                );
             }
-            None => push(&mut out, bucket, prefix.to_owned(), shared),
+        } else {
+            push(
+                &mut out,
+                bucket,
+                prefix.to_owned(),
+                role_permissions(rules, session),
+            );
         }
     }
     out
@@ -365,8 +376,8 @@ mod tests {
                 "admin/",
                 "admin/reports/",
                 &format!("private/{ME}/"),
-                &format!("protected/{ME}/"),
                 "protected/",
+                &format!("protected/{ME}/"),
                 "public/",
             ]
         );
@@ -380,7 +391,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            admin[4].permissions,
+            admin[3].permissions,
             vec![Permission::Get, Permission::List]
         );
     }
@@ -393,5 +404,83 @@ mod tests {
             .map(|location| location.prefix)
             .collect();
         assert_eq!(prefixes, vec!["admin/", "protected/", "public/"]);
+    }
+
+    fn bucket_with_paths(paths: &str) -> BucketConfig {
+        let json = format!(
+            r#"{{"version": "1.5", "storage": {{"aws_region": "us-east-1", "bucket_name": "b", "buckets": [{{"name": "media", "bucket_name": "b", "aws_region": "us-east-1", "paths": {paths}}}]}}}}"#
+        );
+        let outputs = nsh_amplify_core::config::from_config(&json).unwrap();
+        crate::config::bucket(&outputs.storage.unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn a_signed_in_owner_writes_their_protected_prefix_and_others_only_read_it() {
+        let bucket = bucket();
+        let me = session(true, Some(ME), &[]);
+        let guest = session(false, Some(ME), &[]);
+        let mine = format!("protected/{ME}/a.txt");
+        let theirs = format!("protected/{OTHER}/a.txt");
+        for action in [
+            Permission::Get,
+            Permission::List,
+            Permission::Write,
+            Permission::Delete,
+        ] {
+            assert!(check_access(&bucket, &me, &mine, action).is_ok());
+        }
+        assert!(check_access(&bucket, &me, &theirs, Permission::Get).is_ok());
+        assert_eq!(
+            check_access(&bucket, &me, &theirs, Permission::Write)
+                .unwrap_err()
+                .code,
+            UNAUTHORIZED
+        );
+        for action in [Permission::Get, Permission::Write] {
+            assert_eq!(
+                check_access(&bucket, &guest, &mine, action)
+                    .unwrap_err()
+                    .code,
+                UNAUTHORIZED
+            );
+        }
+    }
+
+    #[test]
+    fn a_hand_written_owner_pattern_grants_what_the_backend_shape_does() {
+        let hand = bucket_with_paths(
+            r#"{"protected/{entity_id}/*": {"authenticated": ["get", "list"], "entityidentity": ["get", "list", "write", "delete"]}}"#,
+        );
+        let real = bucket_with_paths(
+            r#"{"protected/*": {"authenticated": ["get", "list"]}, "protected/${cognito-identity.amazonaws.com:sub}/*": {"entityidentity": ["get", "list", "write", "delete"]}}"#,
+        );
+        assert_eq!(hand.paths, real.paths);
+        let keys = [
+            format!("protected/{ME}/a.txt"),
+            format!("protected/{OTHER}/a.txt"),
+            "protected/x".to_owned(),
+        ];
+        let who = [
+            session(true, Some(ME), &[]),
+            session(false, Some(ME), &[]),
+            session(true, None, &[]),
+            session(true, Some(ME), &["admin"]),
+        ];
+        for session in &who {
+            for key in &keys {
+                for action in [
+                    Permission::Get,
+                    Permission::List,
+                    Permission::Write,
+                    Permission::Delete,
+                ] {
+                    assert_eq!(
+                        check_access(&hand, session, key, action).is_ok(),
+                        check_access(&real, session, key, action).is_ok(),
+                        "{key} {action:?}"
+                    );
+                }
+            }
+        }
     }
 }

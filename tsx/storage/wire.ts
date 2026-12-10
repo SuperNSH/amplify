@@ -9,7 +9,8 @@ export const INVALID_PATH = "storage/invalid-path";
 export const NO_IDENTITY_ID = "storage/no-identity-id";
 export const NO_CREDENTIALS = "storage/no-credentials";
 export const CREDENTIALS_EXPIRED = "storage/credentials-expired";
-/** S3 answered RequestExpired: the presigned URL outlived X-Amz-Expires; retrying re-signs it. */
+/** S3 refused the request's time window: the presigned URL expired, or the device clock
+ * is wrong; retrying re-signs it. */
 export const URL_EXPIRED = "storage/url-expired";
 export const UNAUTHORIZED = "storage/unauthorized";
 export const NOT_FOUND = "storage/not-found";
@@ -58,7 +59,7 @@ function compare(a: [string, string], b: [string, string]): number {
 export class S3Signer {
   readonly host: string;
   private readonly region: string;
-  private readonly credentials: AwsCredentials;
+  readonly #credentials: AwsCredentials;
   private readonly unixMs: number;
 
   constructor(bucket: BucketConfig, credentials: AwsCredentials, unixMs: number) {
@@ -67,7 +68,7 @@ export class S3Signer {
     }
     this.host = `${bucket.bucketName}.s3.${bucket.awsRegion}.amazonaws.com`;
     this.region = bucket.awsRegion;
-    this.credentials = credentials;
+    this.#credentials = credentials;
     this.unixMs = unixMs;
   }
 
@@ -87,13 +88,13 @@ export class S3Signer {
     const headerNames = headers.map(([name]) => name).join(";");
     const params: [string, string][] = [
       ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
-      ["X-Amz-Credential", `${this.credentials.accessKeyId}/${scope}`],
+      ["X-Amz-Credential", `${this.#credentials.accessKeyId}/${scope}`],
       ["X-Amz-Date", date],
       ["X-Amz-Expires", String(expiresSeconds)],
       ["X-Amz-SignedHeaders", headerNames],
       ...query,
     ];
-    const token = this.credentials.sessionToken;
+    const token = this.#credentials.sessionToken;
     if (token) params.push(["X-Amz-Security-Token", token]);
     params.sort(compare);
     const canonicalQuery = params
@@ -104,7 +105,7 @@ export class S3Signer {
       .join("");
     const canonical = [method, path, canonicalQuery, canonicalHeaders, headerNames, "UNSIGNED-PAYLOAD"].join("\n");
     const stringToSign = ["AWS4-HMAC-SHA256", date, scope, toHex(sha256(utf8(canonical)))].join("\n");
-    let signingKey = hmacSha256(utf8("AWS4" + this.credentials.secretAccessKey), utf8(day));
+    let signingKey = hmacSha256(utf8("AWS4" + this.#credentials.secretAccessKey), utf8(day));
     for (const part of [this.region, "s3", "aws4_request"]) {
       signingKey = hmacSha256(signingKey, utf8(part));
     }
@@ -259,10 +260,16 @@ function xmlBlocks(body: string, tag: string): string[] {
 /** Maps a failed S3 answer to a stable code; the S3 error code rides in nativeCode. */
 export function mapS3Error(status: number, body: string, key: string): AmplifyError {
   const s3Code = xmlText(body, "Code");
+  const message = xmlText(body, "Message") ?? "";
   let code = UNKNOWN;
   if (s3Code === "ExpiredToken" || s3Code === "TokenRefreshRequired") {
     code = CREDENTIALS_EXPIRED;
-  } else if (s3Code === "RequestExpired") {
+  } else if (
+    s3Code === "RequestExpired" ||
+    s3Code === "RequestTimeTooSkewed" ||
+    (s3Code === "AccessDenied" &&
+      (message.startsWith("Request has expired") || message.startsWith("Request is not yet valid")))
+  ) {
     code = URL_EXPIRED;
   } else if (s3Code === "NoSuchKey" || s3Code === "NoSuchUpload" || s3Code === "NoSuchBucket" || status === 404) {
     code = NOT_FOUND;

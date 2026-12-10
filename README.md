@@ -92,7 +92,9 @@ Before any request, storage checks the bucket's `paths` rules from `amplify_outp
 - The most specific matching path wins, so `admin/reports/*` overrides `admin/*`.
 - A key no path covers is refused. A bucket with no `paths` (older outputs) is left to S3.
 
-Upload multipart parts are 5 MiB, larger when 10,000 parts would not cover the file. A failed or cancelled multipart upload sends `AbortMultipartUpload`. The bucket's CORS must expose `ETag`, which Amplify Gen 2 buckets do. Presigned URLs default to 15 minutes and never outlive the credentials that signed them. `expires_in` takes 1 second to 7 days; anything outside that is refused with `core/invalid-argument`.
+The check saves a round trip; S3 has the last word. Cognito gives a member of a group that group's role *instead of* the authenticated role, so S3 can refuse a group member something `authenticated` or `entityidentity` allows here.
+
+Upload multipart parts are 5 MiB, larger when 10,000 parts would not cover the file. A failed or cancelled multipart upload sends `AbortMultipartUpload`. The bucket's CORS must expose `ETag`, which Amplify Gen 2 buckets do. Amplify does not add a lifecycle rule for unfinished uploads: add `AbortIncompleteMultipartUpload` to the bucket if you upload large files. Those CORS rules do not expose `x-amz-meta-*` or `x-amz-version-id`, so on the web `get_properties` reports no metadata or version. Presigned URLs default to 15 minutes and never outlive the credentials that signed them. `expires_in` takes 1 second to 7 days; anything outside that is refused with `core/invalid-argument`. A request that goes unanswered for 30 seconds, plus time for its body, fails with `core/timeout`; `with_request_timeout` changes that.
 
 | Code | Meaning |
 |---|---|
@@ -101,7 +103,7 @@ Upload multipart parts are 5 MiB, larger when 10,000 parts would not cover the f
 | `storage/no-identity-id` | The path has `{entity_id}` and the session has no identity id |
 | `storage/no-credentials` | No session provider was set |
 | `storage/credentials-expired` | The credentials expired, locally or per S3 (`ExpiredToken`) |
-| `storage/url-expired` | S3 answered `RequestExpired`: a presigned request outlived its `X-Amz-Expires`; retry to re-sign |
+| `storage/url-expired` | S3 refused the request's time window: it expired, or the device clock is wrong; retry to re-sign |
 | `storage/unauthorized` | The path rules or S3 (403) refused the action |
 | `storage/not-found` | S3 404, `NoSuchKey` or `NoSuchUpload` |
 | `storage/canceled` | The upload's `CancelToken` fired |
