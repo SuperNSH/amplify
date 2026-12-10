@@ -1,0 +1,17 @@
+{
+  "name": "amplify-smoke",
+  "id": "com.example.amplifysmoke",
+  "version": "1.0.0",
+  "dependencies": {
+    "nsh-amplify": {
+      "path": "../../tsx"
+    }
+  },
+  "capabilities": {
+    "network": {
+      "hosts": [
+        "*.amazonaws.com"
+      ]
+    }
+  }
+}

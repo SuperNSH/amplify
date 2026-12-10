@@ -1,0 +1,17 @@
+{
+  "name": "amplify-smoke-backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sandbox": "ampx sandbox --once --outputs-out-dir ..",
+    "delete": "ampx sandbox delete",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@aws-amplify/backend": "^1.25.1",
+    "@aws-amplify/backend-cli": "^1.10.1",
+    "aws-cdk-lib": "^2.278.0",
+    "constructs": "^10.8.1",
+    "typescript": "^5.9.3"
+  }
+}

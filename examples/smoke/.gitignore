@@ -1,0 +1,6 @@
+.nsh/
+amplify_outputs.json
+backend/node_modules/
+backend/.amplify/
+backend/amplify_outputs*
+*.log
