@@ -52,6 +52,36 @@ const data = new DataClient(dataConfigFromOutputs(app.outputs.data!));
 
 `EventsClient` is built the same way, from `eventsConfigFromOutputs(app.outputs.events!)`. `Auth` takes `app`, and `AmplifyStorage.fromOutputs` takes `app.outputs`.
 
+## Events
+
+Subscribe with a handler set and an optional `refreshAuth`. Refetch state in `ready`, which runs after every acknowledgement.
+
+```tsx
+import { AmplifyError } from "nsh-amplify/core";
+import { EventsClient, eventsConfigFromOutputs, type Authorization } from "nsh-amplify/events";
+
+const events = new EventsClient(eventsConfigFromOutputs(app.outputs.events!));
+
+async function userAuth(): Promise<Authorization> {
+  const session = await auth.fetchAuthSession();
+  if (!session.tokens) throw new AmplifyError("auth/not-authorized", "signed out");
+  return { mode: "AMAZON_COGNITO_USER_POOLS", token: session.tokens.idToken };
+}
+
+const subscription = events.subscribe("/default/chat", await userAuth(), {
+  next: (event) => renderMessage(event),
+  ready: () => void refetchMessages(),
+  reconnecting: (error) => setStatus(`reconnecting after ${error.code}`),
+  error: (error) => setStatus(`stopped: ${error.code}`),
+}, { refreshAuth: userAuth });
+```
+
+A subscription the server has acknowledged once survives a lost socket. The client waits, then subscribes again with the same id, up to 10 attempts in a row, with backoff from 1 s doubling to 30 s and jitter. The attempt count starts over once a subscription has stayed up for `maxDelayMs` (30 s by default). `reconnect: false` in the `EventsClient` options sends every loss to `error`. Events missed while disconnected are not replayed, so refetch in `ready`. Publishes in flight when the socket drops reject and are never re-sent, because they may already have been delivered. A subscription that fails before its first acknowledgement, or gets a server error frame, goes to `error` at once.
+
+`next(event)` gets each event. `ready()` runs after every acknowledgement. `reconnecting(error)` runs before each retry. `error(error)` runs at most once, when the subscription ends for good, and never after `unsubscribe()` or `close()`. `refreshAuth()` runs before each attempt; a rejection with `core/network` or `core/timeout` counts as a failed attempt, and any other rejection ends the subscription.
+
+Rust apps drive `EventsConnection` themselves, and Data subscriptions do not reconnect.
+
 ## Storage
 
 Storage signs every S3 request as a presigned URL (rusty-s3, query-string SigV4), so requests carry no `Authorization`, `Host` or `Content-Length` header and work under browser `fetch` rules. Each operation asks your session provider for fresh Identity Pool credentials; wire it to Auth. Every request is signed when it is sent, so a long multipart upload or `list` never sends a URL past its 5-minute lifetime, and the provider is asked again if the credentials expire mid-operation.

@@ -1,8 +1,8 @@
 import "./node-crypto";
 import { readFileSync } from "node:fs";
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { fromConfig, fromValue } from "../../core/config";
-import type { AmplifyError } from "../../core/error";
+import { AmplifyError, CORE_CODES } from "../../core/error";
 import {
   ACK_TIMEOUT_MS,
   type Action,
@@ -10,9 +10,12 @@ import {
   EVENTS_CODES,
   EventsClient,
   EventsConnection,
+  type EventsClientOptions,
   type EventsEvent,
   type EventsSubscription,
   OPERATION_TIMEOUT_MS,
+  RECONNECT_DEFAULTS,
+  backoffMs,
   buildPublishRequest,
   connectRequest,
   eventsConfigFromOutputs,
@@ -615,5 +618,564 @@ describe("EventsClient over the global WebSocket", () => {
     });
     expect(codeOf(() => events.subscribe("/-edge-dash", KEY, { next: () => {} }))).toBe(EVENTS_CODES.invalidChannel);
     expect(() => lastSocket()).toThrow();
+  });
+});
+
+describe("reconnecting", () => {
+  beforeEach(installFakeSocket);
+  const opened: EventsClient[] = [];
+  afterEach(() => {
+    for (const events of opened.splice(0)) events.close();
+  });
+
+  const policy = { baseDelayMs: 1, maxDelayMs: 5 };
+  const ACK = { type: "connection_ack", connectionTimeoutMs: 300_000 };
+  const quiet = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+  async function until(condition: () => boolean): Promise<void> {
+    const deadline = Date.now() + 1_000;
+    while (!condition()) {
+      if (Date.now() > deadline) throw new Error("condition not met within 1 s");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  }
+
+  function clientWith(options: EventsClientOptions): EventsClient {
+    const events = new EventsClient(
+      { url: HTTP, region: "us-east-1", apiKey: "da2-key", defaultAuthMode: "API_KEY" },
+      options,
+    );
+    opened.push(events);
+    return events;
+  }
+
+  function acknowledge(socket: FakeSocket, id: string): void {
+    socket.open();
+    socket.message(ACK);
+    socket.message({ type: "subscribe_success", id });
+  }
+
+  test("a dropped socket reconnects and subscribes again with the same id", async () => {
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    const seen: unknown[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: (event) => seen.push(event),
+      ready: () => log.push("ready"),
+      reconnecting: () => log.push("reconnecting"),
+      error: (error) => log.push(`error ${error.code}`),
+    });
+    const first = lastSocket();
+    acknowledge(first, subscription.id);
+    first.drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    const second = lastSocket();
+    second.open();
+    second.message(ACK);
+    expect(second.frames()[1]).toMatchObject({ type: "subscribe", id: subscription.id, channel: "/default/*" });
+    second.message({ type: "subscribe_success", id: subscription.id });
+    second.message({ type: "data", id: subscription.id, event: '{"n":1}' });
+    expect(log).toEqual(["ready", "reconnecting", "ready"]);
+    expect(seen).toEqual([{ n: 1 }]);
+  });
+
+  test("a subscription dropped before its acknowledgement fails at once", async () => {
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    events.subscribe("/default/*", KEY, {
+      next: () => {},
+      reconnecting: () => log.push("reconnecting"),
+      error: (error) => log.push(error.code),
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.drop(1006);
+    await quiet();
+    expect(log).toEqual([EVENTS_CODES.connectionLost]);
+    expect(FakeSocket.instances.length).toBe(1);
+  });
+
+  test("when every attempt fails, error runs once with the loss", async () => {
+    const events = clientWith({ reconnect: { ...policy, attempts: 2 } });
+    const log: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      reconnecting: (error) => log.push(`reconnecting ${error.code}`),
+      error: (error) => log.push(`error ${error.code}`),
+    });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    lastSocket().open();
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 3);
+    lastSocket().open();
+    lastSocket().drop(1006);
+    await quiet();
+    expect(FakeSocket.instances.length).toBe(3);
+    expect(log).toEqual([
+      `reconnecting ${EVENTS_CODES.connectionLost}`,
+      `reconnecting ${EVENTS_CODES.connectionLost}`,
+      `error ${EVENTS_CODES.connectionLost}`,
+    ]);
+  });
+
+  test("an error handler can subscribe again once retries run out, and that subscription reconnects too", async () => {
+    const events = clientWith({ reconnect: { ...policy, attempts: 1 } });
+    const seen: unknown[] = [];
+    const resubscribed: EventsSubscription[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      error: () => {
+        resubscribed.push(events.subscribe("/default/*", KEY, { next: (event) => seen.push(event) }));
+      },
+    });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    lastSocket().open();
+    lastSocket().drop(1006);
+    expect(FakeSocket.instances.length).toBe(3);
+    const [again] = resubscribed;
+    if (!again) throw new Error("the error handler did not subscribe");
+    const third = lastSocket();
+    acknowledge(third, again.id);
+    third.message({ type: "data", id: again.id, event: '{"n":1}' });
+    expect(seen).toEqual([{ n: 1 }]);
+    third.drop(1006);
+    await until(() => FakeSocket.instances.length === 4);
+    lastSocket().open();
+    lastSocket().message(ACK);
+    expect(lastSocket().frames()[1]).toMatchObject({ type: "subscribe", id: again.id });
+  });
+
+  test("unsubscribe while waiting opens no socket and calls no handler", async () => {
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      ready: () => log.push("ready"),
+      reconnecting: () => log.push("reconnecting"),
+      error: () => log.push("error"),
+    });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    subscription.unsubscribe();
+    await quiet();
+    expect(FakeSocket.instances.length).toBe(1);
+    expect(log).toEqual(["ready", "reconnecting"]);
+  });
+
+  test("close while waiting opens no socket and calls no handler", async () => {
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      ready: () => log.push("ready"),
+      reconnecting: () => log.push("reconnecting"),
+      error: () => log.push("error"),
+    });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    events.close();
+    await quiet();
+    expect(FakeSocket.instances.length).toBe(1);
+    expect(log).toEqual(["ready", "reconnecting"]);
+  });
+
+  test("unsubscribing inside reconnecting cancels the attempt", async () => {
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    let subscription: EventsSubscription | undefined;
+    subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      ready: () => log.push("ready"),
+      reconnecting: () => {
+        log.push("reconnecting");
+        subscription?.unsubscribe();
+      },
+      error: () => log.push("error"),
+    });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await quiet();
+    expect(FakeSocket.instances.length).toBe(1);
+    expect(log).toEqual(["ready", "reconnecting"]);
+  });
+
+  test("refreshAuth supplies the key for the reconnect's handshake and subscribe frame", async () => {
+    const fresh: Authorization = { mode: "API_KEY", apiKey: "da2-fresh" };
+    const events = clientWith({ reconnect: policy });
+    const subscription = events.subscribe("/default/*", KEY, { next: () => {} }, { refreshAuth: async () => fresh });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    const second = lastSocket();
+    expect(second.args).toEqual([REALTIME, connectRequest(eventsEndpoint(HTTP), fresh, 0).protocols]);
+    second.open();
+    second.message(ACK);
+    expect(second.frames()[1]).toMatchObject({
+      type: "subscribe",
+      id: subscription.id,
+      authorization: { host: HOST, "x-api-key": "da2-fresh" },
+    });
+  });
+
+  test("a transient refreshAuth failure counts as one more attempt", async () => {
+    let calls = 0;
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    const subscription = events.subscribe(
+      "/default/*",
+      KEY,
+      {
+        next: () => {},
+        reconnecting: () => log.push("reconnecting"),
+        error: (error) => log.push(error.code),
+      },
+      {
+        refreshAuth: async () => {
+          calls += 1;
+          if (calls === 1) throw new AmplifyError(CORE_CODES.network, "offline");
+          return KEY;
+        },
+      },
+    );
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    expect(calls).toBe(2);
+    expect(log).toEqual(["reconnecting", "reconnecting"]);
+  });
+
+  test("a refreshAuth rejection that is not transient ends the subscription", async () => {
+    const events = clientWith({ reconnect: policy });
+    const errors: string[] = [];
+    const subscription = events.subscribe(
+      "/default/*",
+      KEY,
+      { next: () => {}, error: (error) => errors.push(error.code) },
+      {
+        refreshAuth: async () => {
+          throw new AmplifyError("auth/not-authorized", "signed out");
+        },
+      },
+    );
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await quiet();
+    expect(errors).toEqual(["auth/not-authorized"]);
+    expect(FakeSocket.instances.length).toBe(1);
+  });
+
+  test("reconnect: false sends every loss to error at once", async () => {
+    const events = clientWith({ reconnect: false });
+    const log: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      reconnecting: () => log.push("reconnecting"),
+      error: (error) => log.push(error.code),
+    });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await quiet();
+    expect(log).toEqual([EVENTS_CODES.connectionLost]);
+    expect(FakeSocket.instances.length).toBe(1);
+  });
+
+  test("a server error frame on the new socket is final", async () => {
+    const events = clientWith({ reconnect: policy });
+    const errors: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      error: (error) => errors.push(error.code),
+    });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    const second = lastSocket();
+    second.open();
+    second.message(ACK);
+    second.message({ type: "connection_error", errors: [{ errorType: "UnauthorizedException", message: "no" }] });
+    await quiet();
+    expect(errors).toEqual([EVENTS_CODES.unauthorized]);
+    expect(FakeSocket.instances.length).toBe(2);
+  });
+
+  test("a publish in flight when the socket drops rejects and is not sent again", async () => {
+    const events = clientWith({ reconnect: policy });
+    const subscription = events.subscribe("/default/*", KEY, { next: () => {} });
+    acknowledge(lastSocket(), subscription.id);
+    const publish = events.publishRealtime("/default/chat", [1], KEY);
+    lastSocket().drop(1006);
+    await expect(publish).rejects.toMatchObject({ code: EVENTS_CODES.connectionLost });
+    await until(() => FakeSocket.instances.length === 2);
+    const second = lastSocket();
+    second.open();
+    second.message(ACK);
+    expect(second.frames().map((frame) => frame.type)).toEqual(["connection_init", "subscribe"]);
+  });
+
+  test("subscriptions that lost the same socket share one new socket", async () => {
+    const events = clientWith({ reconnect: policy });
+    const a = events.subscribe("/default/a", KEY, { next: () => {} });
+    const b = events.subscribe("/default/b", KEY, { next: () => {} });
+    const first = lastSocket();
+    acknowledge(first, a.id);
+    first.message({ type: "subscribe_success", id: b.id });
+    first.drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    await quiet();
+    expect(FakeSocket.instances.length).toBe(2);
+    const second = lastSocket();
+    second.open();
+    second.message(ACK);
+    expect(second.frames().map((frame) => frame.type)).toEqual(["connection_init", "subscribe", "subscribe"]);
+  });
+
+  test("backoffMs doubles from the base, caps at the maximum and jitters over the upper half", () => {
+    for (const [attempt, low, high] of [
+      [1, 500, 1_000],
+      [2, 1_000, 2_000],
+      [3, 2_000, 4_000],
+      [6, 15_000, 30_000],
+      [20, 15_000, 30_000],
+    ] as const) {
+      expect(backoffMs(attempt, RECONNECT_DEFAULTS, 0)).toBe(low);
+      expect(backoffMs(attempt, RECONNECT_DEFAULTS, 1)).toBe(high);
+    }
+  });
+
+  test("a subscription that stayed up less than maxDelayMs keeps counting attempts", async () => {
+    const events = clientWith({ reconnect: { attempts: 1, baseDelayMs: 1, maxDelayMs: 60_000 } });
+    const errors: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      error: (error) => errors.push(error.code),
+    });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await quiet();
+    expect(FakeSocket.instances.length).toBe(2);
+    expect(errors).toEqual([EVENTS_CODES.connectionLost]);
+  });
+
+  test("close inside reconnecting stops the other subscriptions that lost the same socket", async () => {
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    const a = events.subscribe("/default/a", KEY, {
+      next: () => {},
+      reconnecting: () => {
+        log.push("a reconnecting");
+        events.close();
+      },
+    });
+    const b = events.subscribe("/default/b", KEY, {
+      next: () => {},
+      reconnecting: () => log.push("b reconnecting"),
+      error: () => log.push("b error"),
+    });
+    const first = lastSocket();
+    acknowledge(first, a.id);
+    first.message({ type: "subscribe_success", id: b.id });
+    first.drop(1006);
+    await quiet();
+    expect(log).toEqual(["a reconnecting"]);
+    expect(FakeSocket.instances.length).toBe(1);
+  });
+
+  test("close inside error stops the other subscriptions that lost the same socket", async () => {
+    const events = clientWith({ reconnect: false });
+    const log: string[] = [];
+    const a = events.subscribe("/default/a", KEY, {
+      next: () => {},
+      error: () => {
+        log.push("a error");
+        events.close();
+      },
+    });
+    const b = events.subscribe("/default/b", KEY, {
+      next: () => {},
+      error: (error) => log.push(`b error ${error.code}`),
+    });
+    const first = lastSocket();
+    acknowledge(first, a.id);
+    first.message({ type: "subscribe_success", id: b.id });
+    first.drop(1006);
+    await quiet();
+    expect(log).toEqual(["a error"]);
+    expect(FakeSocket.instances.length).toBe(1);
+  });
+
+  test("subscribing and closing inside reconnecting opens no further socket for the others", async () => {
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    const a = events.subscribe("/default/a", KEY, {
+      next: () => {},
+      reconnecting: () => {
+        events.subscribe("/default/c", KEY, {
+          next: () => log.push("c next"),
+          reconnecting: () => log.push("c reconnecting"),
+          error: () => log.push("c error"),
+        });
+        events.close();
+      },
+    });
+    const b = events.subscribe("/default/b", KEY, {
+      next: () => {},
+      reconnecting: () => log.push("b reconnecting"),
+      error: () => log.push("b error"),
+    });
+    const first = lastSocket();
+    acknowledge(first, a.id);
+    first.message({ type: "subscribe_success", id: b.id });
+    first.drop(1006);
+    await quiet();
+    expect(log).toEqual([]);
+    expect(FakeSocket.instances.length).toBe(2);
+  });
+
+  test("a subscription that stayed up for maxDelayMs gets its attempts back", async () => {
+    const events = clientWith({ reconnect: { ...policy, attempts: 1 } });
+    const errors: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      error: (error) => errors.push(error.code),
+    });
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    acknowledge(lastSocket(), subscription.id);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 3);
+    expect(errors).toEqual([]);
+  });
+
+  test("a connection that goes silent past its keep-alive window reconnects", async () => {
+    const events = clientWith({ reconnect: { ...policy, attempts: 1 } });
+    const log: string[] = [];
+    const subscription = events.subscribe("/default/*", KEY, {
+      next: () => {},
+      reconnecting: (error) => log.push(error.code),
+    });
+    const first = lastSocket();
+    first.open();
+    first.message({ type: "connection_ack", connectionTimeoutMs: 20 });
+    first.message({ type: "subscribe_success", id: subscription.id });
+    await until(() => FakeSocket.instances.length === 2);
+    expect(log).toEqual([EVENTS_CODES.connectionLost]);
+  });
+
+  test("close while refreshAuth is pending opens no socket and calls no handler", async () => {
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    let asked = 0;
+    let finish: (auth: Authorization) => void = () => {};
+    const subscription = events.subscribe(
+      "/default/*",
+      KEY,
+      {
+        next: () => {},
+        ready: () => log.push("ready"),
+        reconnecting: () => log.push("reconnecting"),
+        error: () => log.push("error"),
+      },
+      {
+        refreshAuth: () => {
+          asked += 1;
+          return new Promise<Authorization>((resolve) => {
+            finish = resolve;
+          });
+        },
+      },
+    );
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await until(() => asked === 1);
+    events.close();
+    finish(KEY);
+    await quiet();
+    expect(FakeSocket.instances.length).toBe(1);
+    expect(log).toEqual(["ready", "reconnecting"]);
+  });
+
+  test("unsubscribe while refreshAuth is pending opens no socket and calls no handler", async () => {
+    const events = clientWith({ reconnect: policy });
+    const log: string[] = [];
+    let asked = 0;
+    let finish: (auth: Authorization) => void = () => {};
+    const subscription = events.subscribe(
+      "/default/*",
+      KEY,
+      {
+        next: () => {},
+        ready: () => log.push("ready"),
+        reconnecting: () => log.push("reconnecting"),
+        error: () => log.push("error"),
+      },
+      {
+        refreshAuth: () => {
+          asked += 1;
+          return new Promise<Authorization>((resolve) => {
+            finish = resolve;
+          });
+        },
+      },
+    );
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await until(() => asked === 1);
+    subscription.unsubscribe();
+    finish(KEY);
+    await quiet();
+    expect(FakeSocket.instances.length).toBe(1);
+    expect(log).toEqual(["ready", "reconnecting"]);
+  });
+
+  test("a refreshAuth that throws synchronously with a non-transient error ends the subscription once", async () => {
+    const events = clientWith({ reconnect: policy });
+    const errors: string[] = [];
+    const subscription = events.subscribe(
+      "/default/*",
+      KEY,
+      { next: () => {}, error: (error) => errors.push(error.code) },
+      {
+        refreshAuth: () => {
+          throw new AmplifyError("auth/not-authorized", "signed out");
+        },
+      },
+    );
+    acknowledge(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    await quiet();
+    expect(errors).toEqual(["auth/not-authorized"]);
+    expect(FakeSocket.instances.length).toBe(1);
+  });
+
+  test("subscribing a second channel inside reconnecting puts both on one new socket", async () => {
+    const events = clientWith({ reconnect: policy });
+    let late: EventsSubscription | undefined;
+    const a = events.subscribe("/default/a", KEY, {
+      next: () => {},
+      reconnecting: () => {
+        late = events.subscribe("/default/b", KEY, { next: () => {} });
+      },
+    });
+    acknowledge(lastSocket(), a.id);
+    lastSocket().drop(1006);
+    await until(() => FakeSocket.instances.length === 2);
+    const second = lastSocket();
+    second.open();
+    second.message(ACK);
+    await until(() => second.frames().filter((frame) => frame.type === "subscribe").length === 2);
+    if (!late) throw new Error("the reconnecting handler did not subscribe");
+    expect(second.frames().filter((frame) => frame.type === "subscribe").map((frame) => frame.id).sort()).toEqual(
+      [a.id, late.id].sort(),
+    );
+    expect(FakeSocket.instances.length).toBe(2);
   });
 });

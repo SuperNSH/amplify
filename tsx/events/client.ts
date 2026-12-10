@@ -1,10 +1,11 @@
 import type { EventsOutputs } from "../core/config";
-import { AmplifyError, toAmplifyError } from "../core/error";
-import { nowUnixMs } from "../core/transport";
+import { AmplifyError, CORE_CODES, toAmplifyError } from "../core/error";
+import { nowUnixMs, withTimeout } from "../core/transport";
 import { type AuthMode, type Authorization, parseAuthMode } from "./auth";
 import { type EventsEndpoint, connectRequest, eventsEndpoint } from "./endpoint";
 import { EVENTS_CODES } from "./error";
 import { type PublishResult, publish } from "./publish";
+import { RECONNECT_DEFAULTS, type ReconnectOptions, backoffMs, isConnectionLoss } from "./reconnect";
 import { type Action, type EventsEvent, EventsConnection } from "./realtime";
 
 export interface EventsConfig {
@@ -23,12 +24,21 @@ export function eventsConfigFromOutputs(outputs: EventsOutputs): EventsConfig {
   };
 }
 
-// `next` gets each event; `error` runs at most once, and never after the caller unsubscribed.
-// `ready` runs once the server acknowledges; events published before then are never delivered.
+const REFRESH_AUTH_TIMEOUT_MS = 30_000;
+
+export interface EventsClientOptions {
+  reconnect?: ReconnectOptions | false;
+}
+
 export interface ChannelHandlers {
   next(event: unknown): void;
   ready?(): void;
+  reconnecting?(error: AmplifyError): void;
   error?(error: AmplifyError): void;
+}
+
+export interface SubscribeOptions {
+  refreshAuth?(): Promise<Authorization>;
 }
 
 export interface EventsSubscription {
@@ -41,22 +51,48 @@ interface Pending {
   reject(error: AmplifyError): void;
 }
 
+interface Channel {
+  readonly id: string;
+  readonly name: string;
+  auth: Authorization;
+  readonly handlers: ChannelHandlers;
+  readonly options: SubscribeOptions;
+  live: Live | null;
+  established: boolean;
+  readyAt: number | null;
+  attempts: number;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
 interface Live {
   conn: EventsConnection;
   socket: WebSocket | null;
-  channels: Map<string, ChannelHandlers>;
+  channels: Map<string, Channel>;
   publishes: Map<string, Pending>;
   timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+function reconnectPolicy(reconnect: ReconnectOptions | false | undefined): Required<ReconnectOptions> | null {
+  if (reconnect === false) return null;
+  return {
+    attempts: reconnect?.attempts ?? RECONNECT_DEFAULTS.attempts,
+    baseDelayMs: reconnect?.baseDelayMs ?? RECONNECT_DEFAULTS.baseDelayMs,
+    maxDelayMs: reconnect?.maxDelayMs ?? RECONNECT_DEFAULTS.maxDelayMs,
+  };
 }
 
 export class EventsClient {
   readonly config: EventsConfig;
   readonly endpoint: EventsEndpoint;
+  private readonly reconnect: Required<ReconnectOptions> | null;
+  private readonly subscriptions = new Set<Channel>();
+  private readonly retrying = new Set<Channel>();
   private live: Live | null = null;
 
-  constructor(config: EventsConfig) {
+  constructor(config: EventsConfig, options: EventsClientOptions = {}) {
     this.config = config;
     this.endpoint = eventsEndpoint(config.url);
+    this.reconnect = reconnectPolicy(options.reconnect);
   }
 
   // The configured API key as an `Authorization`, if the outputs carry one.
@@ -69,19 +105,27 @@ export class EventsClient {
     return publish(this.endpoint, channel, events, auth);
   }
 
-  // Shares one socket with subscriptions; it closes when nothing is left on it.
-  subscribe(channel: string, auth: Authorization, handlers: ChannelHandlers): EventsSubscription {
-    const id = crypto.randomUUID();
-    const live = this.attach(auth, (conn, now) => conn.subscribe(id, channel, auth, now), (live) =>
-      live.channels.set(id, handlers),
-    );
-    return {
-      id,
-      unsubscribe: () => {
-        live.channels.delete(id);
-        this.run(live, live.conn.unsubscribe(id));
-      },
+  subscribe(channel: string, auth: Authorization, handlers: ChannelHandlers, options: SubscribeOptions = {}): EventsSubscription {
+    const sub: Channel = {
+      id: crypto.randomUUID(),
+      name: channel,
+      auth,
+      handlers,
+      options,
+      live: null,
+      established: false,
+      readyAt: null,
+      attempts: 0,
+      timer: undefined,
     };
+    this.subscriptions.add(sub);
+    try {
+      this.start(sub);
+    } catch (error) {
+      this.subscriptions.delete(sub);
+      throw error;
+    }
+    return { id: sub.id, unsubscribe: () => this.stop(sub) };
   }
 
   // Publishes 1 to 5 events over the socket.
@@ -94,16 +138,46 @@ export class EventsClient {
     });
   }
 
-  // Cancels every subscription and pending publish and closes the socket.
   close(): void {
+    for (const channel of [...this.subscriptions]) this.release(channel);
     if (this.live) this.run(this.live, this.live.conn.close());
+  }
+
+  private start(channel: Channel): void {
+    this.attach(
+      channel.auth,
+      (conn, now) => conn.subscribe(channel.id, channel.name, channel.auth, now),
+      (live) => {
+        channel.live = live;
+        live.channels.set(channel.id, channel);
+      },
+    );
+  }
+
+  private stop(channel: Channel): void {
+    const live = channel.live;
+    this.release(channel);
+    if (live) this.run(live, live.conn.unsubscribe(channel.id));
+  }
+
+  private release(channel: Channel): void {
+    this.subscriptions.delete(channel);
+    this.retrying.delete(channel);
+    clearTimeout(channel.timer);
+    channel.live?.channels.delete(channel.id);
+    channel.live = null;
+  }
+
+  private fail(channel: Channel, error: AmplifyError): void {
+    this.release(channel);
+    safely(() => channel.handlers.error?.(error));
   }
 
   private attach(
     auth: Authorization,
     start: (conn: EventsConnection, now: number) => Action[],
     register: (live: Live) => void,
-  ): Live {
+  ): void {
     const now = nowUnixMs();
     // A closed socket can still be `this.live` while its error handlers run.
     const existing = this.live && !this.live.conn.isClosed() ? this.live : null;
@@ -123,7 +197,6 @@ export class EventsClient {
       this.open(live, socketRequest.url, socketRequest.protocols);
     }
     this.run(live, actions);
-    return live;
   }
 
   private open(live: Live, url: string, protocols: string[]): void {
@@ -148,6 +221,13 @@ export class EventsClient {
   }
 
   private run(live: Live, actions: Action[]): void {
+    const lost = actions.some(
+      (action) =>
+        action.kind === "emit" &&
+        action.event.type === "disconnected" &&
+        action.event.error !== null &&
+        isConnectionLoss(action.event.error),
+    );
     for (const action of actions) {
       if (action.kind === "send") {
         try {
@@ -163,7 +243,7 @@ export class EventsClient {
           // The socket is already gone; the state machine has resolved everything.
         }
       } else {
-        dispatch(live, action.event);
+        this.dispatch(live, action.event, lost);
       }
     }
     if (live.timer !== undefined) clearTimeout(live.timer);
@@ -184,46 +264,87 @@ export class EventsClient {
       );
     }
   }
-}
 
-function dispatch(live: Live, event: EventsEvent): void {
-  switch (event.type) {
-    case "data": {
-      const handlers = live.channels.get(event.id);
-      if (handlers) safely(() => handlers.next(event.event));
-      return;
+  private dispatch(live: Live, event: EventsEvent, lost: boolean): void {
+    switch (event.type) {
+      case "data": {
+        const channel = live.channels.get(event.id);
+        if (channel) safely(() => channel.handlers.next(event.event));
+        return;
+      }
+      case "subscribed": {
+        const channel = live.channels.get(event.id);
+        if (!channel) return;
+        channel.established = true;
+        channel.readyAt = nowUnixMs();
+        safely(() => channel.handlers.ready?.());
+        return;
+      }
+      case "published": {
+        const pending = live.publishes.get(event.id);
+        live.publishes.delete(event.id);
+        pending?.resolve(event.result);
+        return;
+      }
+      case "failed": {
+        const channel = live.channels.get(event.id);
+        live.channels.delete(event.id);
+        if (channel) {
+          channel.live = null;
+          if (!(lost && this.retry(channel, event.error))) this.fail(channel, event.error);
+        }
+        const pending = live.publishes.get(event.id);
+        live.publishes.delete(event.id);
+        pending?.reject(event.error);
+        return;
+      }
+      case "cancelled": {
+        const channel = live.channels.get(event.id);
+        live.channels.delete(event.id);
+        if (channel) channel.live = null;
+        const pending = live.publishes.get(event.id);
+        live.publishes.delete(event.id);
+        pending?.reject(
+          new AmplifyError(EVENTS_CODES.connectionClosed, "the connection closed before the publish was answered"),
+        );
+        return;
+      }
+      default:
+        return;
     }
-    case "subscribed": {
-      const handlers = live.channels.get(event.id);
-      if (handlers) safely(() => handlers.ready?.());
-      return;
+  }
+
+  private retry(channel: Channel, error: AmplifyError): boolean {
+    const policy = this.reconnect;
+    if (!policy || !channel.established) return false;
+    if (channel.readyAt !== null && nowUnixMs() - channel.readyAt >= policy.maxDelayMs) channel.attempts = 0;
+    channel.readyAt = null;
+    if (channel.attempts >= policy.attempts) return false;
+    channel.attempts += 1;
+    this.retrying.add(channel);
+    channel.timer = setTimeout(() => void this.reopen(channel), backoffMs(channel.attempts, policy, Math.random()));
+    safely(() => channel.handlers.reconnecting?.(error));
+    return true;
+  }
+
+  private async reopen(channel: Channel): Promise<void> {
+    if (channel.options.refreshAuth) {
+      try {
+        channel.auth = await withTimeout(channel.options.refreshAuth(), REFRESH_AUTH_TIMEOUT_MS);
+      } catch (thrown) {
+        if (!this.retrying.delete(channel)) return;
+        const error = toAmplifyError(thrown);
+        const transient = error.code === CORE_CODES.network || error.code === CORE_CODES.timeout;
+        if (!(transient && this.retry(channel, error))) this.fail(channel, error);
+        return;
+      }
     }
-    case "published": {
-      const pending = live.publishes.get(event.id);
-      live.publishes.delete(event.id);
-      pending?.resolve(event.result);
-      return;
+    if (!this.retrying.delete(channel)) return;
+    try {
+      this.start(channel);
+    } catch (thrown) {
+      this.fail(channel, toAmplifyError(thrown));
     }
-    case "failed": {
-      const handlers = live.channels.get(event.id);
-      live.channels.delete(event.id);
-      if (handlers) safely(() => handlers.error?.(event.error));
-      const pending = live.publishes.get(event.id);
-      live.publishes.delete(event.id);
-      pending?.reject(event.error);
-      return;
-    }
-    case "cancelled": {
-      live.channels.delete(event.id);
-      const pending = live.publishes.get(event.id);
-      live.publishes.delete(event.id);
-      pending?.reject(
-        new AmplifyError(EVENTS_CODES.connectionClosed, "the connection closed before the publish was answered"),
-      );
-      return;
-    }
-    default:
-      return;
   }
 }
 

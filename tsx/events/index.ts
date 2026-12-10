@@ -16,6 +16,10 @@ export type { Action, EventsEvent } from "./realtime";
 export { EventsClient, eventsConfigFromOutputs } from "./client";
 export type {
   ChannelHandlers,
+  EventsClientOptions,
   EventsConfig,
   EventsSubscription,
+  SubscribeOptions,
 } from "./client";
+export { RECONNECT_DEFAULTS, backoffMs } from "./reconnect";
+export type { ReconnectOptions } from "./reconnect";
