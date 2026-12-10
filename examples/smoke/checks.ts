@@ -9,7 +9,7 @@ import {
   type AmplifyApp,
   type AwsCredentials,
 } from "nsh-amplify/core";
-import { Auth, AUTH_CODES, type AuthSession } from "nsh-amplify/auth";
+import { Auth, AUTH_CODES, type AuthSession, MemoryStore } from "nsh-amplify/auth";
 import {
   type Authorization as DataAuthorization,
   DATA_CODES,
@@ -118,6 +118,20 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((byte, at) => byte === b[at]);
 }
 
+function smokeUser(outputs: unknown): { username: string; password: string } {
+  const section = field(field(outputs, "custom"), "smoke_user");
+  const username = section?.username;
+  const password = section?.password;
+  if (typeof username !== "string" || typeof password !== "string") {
+    throw new AmplifyError(CORE_CODES.invalidArgument, "amplify_outputs has no custom.smoke_user section");
+  }
+  return { username, password };
+}
+
+function isolatedAuth(app: AmplifyApp): Auth {
+  return new Auth(app, { store: new MemoryStore() });
+}
+
 export function smokeChecks(outputs: unknown): Check[] {
   const app: AmplifyApp = configure(fromValue(outputs));
 
@@ -130,6 +144,60 @@ export function smokeChecks(outputs: unknown): Check[] {
           throw new AmplifyError(AUTH_CODES.invalidResponse, "a guest session holds user tokens");
         }
         return `guest identity in ${identityId.split(":")[0]}; no user tokens`;
+      },
+    },
+    {
+      name: "Password sign-in",
+      async run() {
+        const { username, password } = smokeUser(outputs);
+        const auth = isolatedAuth(app);
+        return withCleanup(
+          async () => {
+            const user = await bounded(auth.signIn(username, password));
+            const session = await bounded(auth.fetchAuthSession());
+            if (session.tokens === null || session.credentials === null || session.identityId === null) {
+              throw new AmplifyError(AUTH_CODES.invalidResponse, "the signed-in session lacks tokens, credentials or an identity id");
+            }
+            if (session.userSub !== user.userId || auth.currentUser()?.userId !== user.userId) {
+              throw new AmplifyError(AUTH_CODES.invalidResponse, "the session belongs to a user other than the one that signed in");
+            }
+            await bounded(auth.signOut());
+            const after = await bounded(auth.fetchAuthSession());
+            if (auth.currentUser() !== null || after.tokens !== null) {
+              throw new AmplifyError(AUTH_CODES.invalidResponse, "a signed-out device still holds the user's tokens");
+            }
+            return "signed in, got credentials, signed out";
+          },
+          () => bounded(auth.signOut()),
+        );
+      },
+    },
+    {
+      name: "Forced token refresh",
+      async run() {
+        const { username, password } = smokeUser(outputs);
+        const auth = isolatedAuth(app);
+        return withCleanup(
+          async () => {
+            const user = await bounded(auth.signIn(username, password));
+            const before = await bounded(auth.fetchAuthSession());
+            const first = await bounded(auth.fetchAuthSession(true));
+            const second = await bounded(auth.fetchAuthSession(true));
+            const sessions = [before, first, second];
+            if (sessions.some((session) => session.tokens === null)) {
+              throw new AmplifyError(AUTH_CODES.invalidResponse, "a refreshed session holds no tokens");
+            }
+            const accessTokens = new Set(sessions.map((session) => session.tokens?.accessToken));
+            if (accessTokens.size !== sessions.length) {
+              throw new AmplifyError(AUTH_CODES.invalidResponse, "a forced refresh returned the same access token");
+            }
+            if (sessions.some((session) => session.userSub !== user.userId || session.credentials === null)) {
+              throw new AmplifyError(AUTH_CODES.invalidResponse, "a refreshed session changed user or lost its credentials");
+            }
+            return "refreshed twice, with new tokens each time";
+          },
+          () => bounded(auth.signOut()),
+        );
       },
     },
     {
@@ -201,7 +269,7 @@ export function smokeChecks(outputs: unknown): Check[] {
     {
       name: "Events publish and subscribe",
       async run() {
-        const events = new EventsClient(eventsConfigFromOutputs(required(app.outputs.events, "events")));
+        const events = new EventsClient(eventsConfigFromOutputs(required(app.outputs.events, "events")), { reconnect: false });
         const auth = events.apiKey();
         if (auth === null) {
           throw new AmplifyError(EVENTS_CODES.missingCredentials, "amplify_outputs has no events API key");

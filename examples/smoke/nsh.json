@@ -8,6 +8,7 @@
     }
   },
   "capabilities": {
+    "windows": true,
     "network": {
       "hosts": [
         "*.amazonaws.com"
