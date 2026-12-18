@@ -10,7 +10,7 @@ exclude = ["examples"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/SuperNSH/amplify"
@@ -27,7 +27,7 @@ base64 = "0.22"
 url = "2"
 num-bigint = { version = "0.4", default-features = false }
 rusty-s3 = "0.12"
-nsh-amplify-core = { path = "crates/nsh-amplify-core", version = "0.1.0" }
+nsh-amplify-core = { path = "crates/nsh-amplify-core", version = "0.2.0" }
 
 [profile.release]
 lto = "thin"
