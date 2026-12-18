@@ -6,7 +6,7 @@ A live check of `nsh-amplify` against a real Amplify Gen 2 backend. The app runs
 
 - Node 22 or later.
 - An AWS account with credentials configured (`AWS_PROFILE` or the usual environment variables) that may create IAM roles, in a CDK-bootstrapped region. If the region is not bootstrapped, the sandbox says so and opens the page that does it.
-- NSH 0.10.0 (`nsh --version`).
+- NSH 0.10.1 (`nsh --version`).
 
 ## Run it
 

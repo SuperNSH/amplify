@@ -1,7 +1,7 @@
 {
   "name": "nsh-amplify",
   "version": "0.1.0",
-  "nsh": ">=0.10.0",
+  "nsh": ">=0.10.1",
   "exports": {
     "nsh-amplify": "tsx/index.ts",
     "nsh-amplify/core": "tsx/core/index.ts",
