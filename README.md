@@ -30,7 +30,7 @@ TSX apps add the package from a checkout until it is published, as a path depend
 }
 ```
 
-Needs NSH 0.10.1 or later. `nsh-amplify` re-exports core at the top level and each product as a namespace (`auth`, `data`, `events`, `storage`); the subpath imports in the table above work too.
+Needs NSH 0.11.0 or later. `nsh-amplify` re-exports core at the top level and each product as a namespace (`auth`, `data`, `events`, `storage`); the subpath imports in the table above work too.
 
 ## Configure
 
