@@ -3,11 +3,13 @@ mod control;
 mod copy;
 mod download;
 mod files;
+mod native;
 pub mod paths;
 pub mod storage;
 mod upload;
 pub mod wire;
 
+pub use crate::native::NativeFiles;
 pub use crate::{
     config::{AccessRules, BucketConfig, Permission, bucket, storage_outputs},
     copy::{CopyOptions, CopyResult},
@@ -25,3 +27,10 @@ pub use crate::{
         redact_url, redact_urls,
     },
 };
+
+use nsh_core::prelude::*;
+
+#[native_module("nsh-amplify-storage/native")]
+fn native_module(registry: &mut Registry) {
+    registry.class::<NativeFiles>();
+}

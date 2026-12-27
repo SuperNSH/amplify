@@ -85,7 +85,14 @@ class NativeSecureStore {
   }
 }
 
+class NativeFiles {
+  async size(): Promise<number> {
+    throw Object.assign(new Error("no file paths"), { code: "core/unavailable" });
+  }
+}
+
 mock.module("nsh", () => ({ signal, Storage, host: hostChannel, openUrl, UrlScheme }));
+mock.module("nsh-amplify-storage/native", () => ({ NativeFiles }));
 mock.module("nsh-amplify-auth/native", () => ({ NativeSecureStore }));
 
 export function resetDevice(): void {

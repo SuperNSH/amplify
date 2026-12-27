@@ -1,7 +1,11 @@
+export { type FileSystem, NativeFileSystem } from "./files";
 export {
   AmplifyStorage,
   CancelToken,
   fetchTransport,
+  type CopyOptions,
+  type CopyResult,
+  type DownloadOptions,
   type DownloadResult,
   type GetUrlOptions,
   type ListOptions,
@@ -32,7 +36,13 @@ export {
 } from "./paths";
 export {
   CANCELED,
+  COPY_PART_SIZE,
   CREDENTIALS_EXPIRED,
+  DEFAULT_CHUNK_SIZE,
+  FILE_ERROR,
+  MAX_COPY_SIZE,
+  PAUSED,
+  copySource,
   DEFAULT_URL_EXPIRES_SECONDS,
   INVALID_PATH,
   MAX_PARTS,

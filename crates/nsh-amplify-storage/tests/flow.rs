@@ -5,11 +5,15 @@ use std::{
     time::Duration,
 };
 
-use nsh_amplify_core::{error::AmplifyError, sigv4::AwsCredentials};
+use nsh_amplify_core::{
+    LocalFuture, ProviderSession, RetryPolicy, SessionProvider, error::AmplifyError,
+    sigv4::AwsCredentials,
+};
 use nsh_amplify_storage::{
-    AmplifyStorage, CANCELED, CREDENTIALS_EXPIRED, CancelToken, GetUrlOptions, ListOptions,
-    MIN_PART_SIZE, NO_CREDENTIALS, NOT_FOUND, REQUEST_EXPIRES, SendFuture, StorageSession,
-    TransferProgress, UNAUTHORIZED, UNKNOWN, URL_EXPIRED, UploadOptions,
+    AmplifyStorage, CANCELED, CREDENTIALS_EXPIRED, CancelToken, CopyOptions, DownloadOptions,
+    FILE_ERROR, GetUrlOptions, ListOptions, MIN_PART_SIZE, NO_CREDENTIALS, NOT_FOUND, PAUSED,
+    REQUEST_EXPIRES, S3Signer, SendFuture, StorageSession, TransferProgress, UNAUTHORIZED, UNKNOWN,
+    URL_EXPIRED, UploadOptions,
 };
 use nsh_core::{
     element::HttpResponse,
@@ -85,6 +89,7 @@ fn stubbed(outputs: &str, clock: impl Fn() -> i64 + 'static) -> (AmplifyStorage,
     let transport = Rc::clone(&stub);
     let storage = AmplifyStorage::from_outputs(&outputs)
         .unwrap()
+        .with_retry(RetryPolicy::NONE)
         .with_clock(clock)
         .with_transport(move |request: HttpRequest| {
             transport.sent.borrow_mut().push(Sent {
@@ -717,6 +722,7 @@ fn storage_hanging_on(
     let answers = RefCell::new(VecDeque::from(answers));
     AmplifyStorage::from_outputs(&outputs)
         .unwrap()
+        .with_retry(RetryPolicy::NONE)
         .with_clock(|| NOW)
         .with_session(|| Box::pin(async { Ok(session(None)) }))
         .with_request_timeout(Duration::from_millis(20))
@@ -917,4 +923,254 @@ async fn a_guest_cannot_write_a_protected_prefix() {
         .unwrap_err();
     assert_eq!(error.code, UNAUTHORIZED);
     assert!(stub.sent.borrow().is_empty());
+}
+
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let path = std::env::temp_dir().join(format!("nsh-amplify-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Scratch(path)
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn head() -> Result<HttpResponse, AmplifyError> {
+    answer(200, &[("Content-Length", "10"), ("ETag", "\"v1\"")], "")
+}
+
+fn header<'a>(sent: &'a Sent, name: &str) -> Option<&'a str> {
+    sent.headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn upload_file_sends_the_bytes_of_the_file() {
+    let (storage, stub) = storage();
+    let scratch = Scratch::new("upload");
+    std::fs::write(scratch.path("in"), b"hello").unwrap();
+    queue(&stub, vec![answer(200, &[("etag", "\"e\"")], "")]);
+    let result = storage
+        .upload_file("public/a", scratch.path("in"), UploadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(result.size, 5);
+    assert_eq!(stub.sent.borrow()[0].body, b"hello");
+    let missing = storage
+        .upload_file(
+            "public/a",
+            scratch.path("nothing"),
+            UploadOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, FILE_ERROR);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn download_file_resumes_from_the_partial_file() {
+    let (storage, stub) = storage();
+    let scratch = Scratch::new("resume");
+    let options = DownloadOptions {
+        chunk_size: Some(4),
+        ..DownloadOptions::default()
+    };
+    queue(
+        &stub,
+        vec![
+            head(),
+            answer(206, &[], "0123"),
+            Err(AmplifyError::new("core/network", "offline")),
+        ],
+    );
+    let out = scratch.path("out");
+    storage
+        .download_file("public/a", &out, options.clone())
+        .await
+        .unwrap_err();
+    assert!(!out.exists());
+    assert_eq!(std::fs::read(scratch.path("out.part")).unwrap(), b"0123");
+
+    queue(
+        &stub,
+        vec![head(), answer(206, &[], "4567"), answer(206, &[], "89")],
+    );
+    storage
+        .download_file("public/a", &out, options)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"0123456789");
+    let sent = stub.sent.borrow();
+    let last = sent.last().unwrap();
+    assert_eq!(header(last, "Range"), Some("bytes=8-9"));
+    assert_eq!(header(last, "If-Match"), Some("\"v1\""));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_download_discards_the_partial_file_and_a_paused_one_keeps_it() {
+    for (cancel, code) in [(true, CANCELED), (false, PAUSED)] {
+        let (storage, stub) = storage();
+        let scratch = Scratch::new(if cancel { "cancel" } else { "pause" });
+        let token = CancelToken::new();
+        let stopper = token.clone();
+        queue(&stub, vec![head(), answer(206, &[], "0123")]);
+        let options = DownloadOptions {
+            chunk_size: Some(4),
+            cancel: Some(token),
+            on_progress: Some(Rc::new(move |_| {
+                if cancel {
+                    stopper.cancel();
+                } else {
+                    stopper.pause();
+                }
+            })),
+            ..DownloadOptions::default()
+        };
+        let error = storage
+            .download_file("public/a", scratch.path("out"), options)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(scratch.path("out.part").exists(), !cancel);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_upload_sends_only_the_missing_parts() {
+    let (storage, stub) = storage();
+    let parts = format!(
+        "<ListPartsResult><Bucket>b</Bucket><Key>k</Key><UploadId>up-1</UploadId><MaxParts>1000</MaxParts><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><LastModified>2023-01-01T00:00:00.000Z</LastModified><ETag>\"p1\"</ETag><Size>{MIN_PART_SIZE}</Size></Part></ListPartsResult>"
+    );
+    queue(
+        &stub,
+        vec![
+            answer(200, &[], &parts),
+            answer(200, &[("etag", "\"p2\"")], ""),
+            answer(200, &[], COMPLETED),
+        ],
+    );
+    let options = UploadOptions {
+        resume_upload_id: Some("up-1".to_owned()),
+        ..UploadOptions::default()
+    };
+    storage
+        .upload_data("public/big.bin", vec![0; MIN_PART_SIZE * 2], options)
+        .await
+        .unwrap();
+    let sent = stub.sent.borrow();
+    let methods: Vec<&str> = sent.iter().map(|s| s.method.as_str()).collect();
+    assert_eq!(methods, ["GET", "PUT", "POST"]);
+    assert!(sent[1].url.contains("partNumber=2"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn copy_signs_the_source_header() {
+    let (storage, stub) = storage();
+    queue(
+        &stub,
+        vec![
+            head(),
+            answer(
+                200,
+                &[],
+                "<CopyObjectResult><ETag>&quot;c&quot;</ETag></CopyObjectResult>",
+            ),
+        ],
+    );
+    let result = storage
+        .copy("public/a b", "public/c", CopyOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(result.etag.as_deref(), Some("\"c\""));
+    assert_eq!(result.size, 10);
+    let sent = stub.sent.borrow();
+    assert!(
+        header(&sent[1], "x-amz-copy-source")
+            .unwrap()
+            .ends_with("/public/a%20b")
+    );
+    assert!(sent[1].url.contains("x-amz-copy-source"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_error_is_retried() {
+    let (storage, stub) = storage();
+    let storage = storage.with_retry(RetryPolicy {
+        max_attempts: 2,
+        base_delay_ms: 0,
+        max_delay_ms: 0,
+    });
+    queue(
+        &stub,
+        vec![
+            answer(500, &[], "<Error><Code>InternalError</Code></Error>"),
+            answer(204, &[], ""),
+        ],
+    );
+    storage.remove("public/a", None).await.unwrap();
+    assert_eq!(stub.sent.borrow().len(), 2);
+}
+
+#[test]
+fn china_regions_use_their_partition_domain() {
+    let outputs =
+        nsh_amplify_core::from_config(&FIXTURE.replace("us-east-1", "cn-north-1")).unwrap();
+    let storage = nsh_amplify_storage::storage_outputs(&outputs).unwrap();
+    let bucket = nsh_amplify_storage::bucket(&storage, None).unwrap();
+    let signer = S3Signer::new(&bucket, &session(None).credentials, NOW).unwrap();
+    let url = signer.presign_get("a", Duration::from_secs(60));
+    assert!(url.contains(".s3.cn-north-1.amazonaws.com.cn/a?"), "{url}");
+}
+
+struct Provider {
+    fail: Cell<bool>,
+}
+
+impl SessionProvider for Provider {
+    fn provider_session(
+        &self,
+        _force_refresh: bool,
+    ) -> LocalFuture<'_, Result<ProviderSession, AmplifyError>> {
+        let fail = self.fail.get();
+        Box::pin(async move {
+            Ok(ProviderSession {
+                access_token: Some("a".to_owned()),
+                id_token: Some("i".to_owned()),
+                credentials: (!fail).then(|| session(None).credentials),
+                identity_id: Some(ME.to_owned()),
+                groups: vec!["admin".to_owned()],
+                credentials_error: fail.then(|| AmplifyError::new("auth/not-authorized", "no")),
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn with_auth_takes_groups_and_reports_a_credential_failure() {
+    let (storage, stub) = stubbed(FIXTURE, || NOW);
+    let provider = Rc::new(Provider {
+        fail: Cell::new(false),
+    });
+    let storage = storage.with_auth(provider.clone());
+    queue(&stub, vec![answer(200, &[("Content-Length", "1")], "")]);
+    storage
+        .get_properties("admin/reports/q1.pdf", None)
+        .await
+        .unwrap();
+    provider.fail.set(true);
+    let error = storage.remove("public/a", None).await.unwrap_err();
+    assert_eq!(error.code, "auth/not-authorized");
 }

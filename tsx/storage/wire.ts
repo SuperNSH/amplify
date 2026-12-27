@@ -2,6 +2,7 @@ import { AmplifyError } from "../core/error";
 import type { AwsCredentials } from "../core/sigv4";
 import { toHex, utf8 } from "../core/bytes";
 import { hmacSha256, sha256 } from "../core/crypto";
+import { awsDomain } from "../core/partition";
 import type { BucketConfig } from "./config";
 
 export const NO_BUCKET = "storage/no-bucket";
@@ -16,12 +17,17 @@ export const UNAUTHORIZED = "storage/unauthorized";
 export const NOT_FOUND = "storage/not-found";
 export const CANCELED = "storage/canceled";
 export const UNKNOWN = "storage/unknown";
+export const PAUSED = "storage/paused";
+export const FILE_ERROR = "storage/file-error";
 const INVALID_ARGUMENT = "core/invalid-argument";
 const PARSE_ERROR = "core/parse-error";
 
 /** S3's smallest part except the last; uploads up to this size go in one PUT. */
 export const MIN_PART_SIZE = 5 * 1024 * 1024;
 export const MAX_PARTS = 10_000;
+export const DEFAULT_CHUNK_SIZE = 5 * 1024 * 1024;
+export const MAX_COPY_SIZE = 5 * 1024 * 1024 * 1024;
+export const COPY_PART_SIZE = 512 * 1024 * 1024;
 export const DEFAULT_URL_EXPIRES_SECONDS = 900;
 export const MAX_URL_EXPIRES_SECONDS = 7 * 24 * 60 * 60;
 /** How long the presigned URL behind each direct request stays valid. */
@@ -33,6 +39,7 @@ export interface S3Request {
   url: string;
   headers: [string, string][];
   body: Uint8Array | null;
+  signal?: AbortSignal;
 }
 
 export function encodeRfc3986(text: string): string {
@@ -66,7 +73,7 @@ export class S3Signer {
     if (!Number.isFinite(unixMs)) {
       throw new AmplifyError(INVALID_ARGUMENT, "unixMs is out of range");
     }
-    this.host = `${bucket.bucketName}.s3.${bucket.awsRegion}.amazonaws.com`;
+    this.host = `${bucket.bucketName}.s3.${bucket.awsRegion}.${awsDomain(bucket.awsRegion)}`;
     this.region = bucket.awsRegion;
     this.#credentials = credentials;
     this.unixMs = unixMs;
@@ -119,6 +126,44 @@ export class S3Signer {
 
   getObject(key: string): S3Request {
     return request("GET", this.presignGet(key, REQUEST_EXPIRES_SECONDS));
+  }
+
+  getRange(key: string, start: number, end: number, etag: string | null): S3Request {
+    const headers: [string, string][] = [["Range", byteRange(start, end)]];
+    if (etag !== null) headers.push(["If-Match", etag]);
+    return request("GET", this.presignGet(key, REQUEST_EXPIRES_SECONDS), headers);
+  }
+
+  listParts(key: string, uploadId: string, marker: number | null): S3Request {
+    const query: [string, string][] = [["uploadId", uploadId]];
+    if (marker !== null) query.push(["part-number-marker", String(marker)]);
+    return request("GET", this.presign("GET", key, REQUEST_EXPIRES_SECONDS, query));
+  }
+
+  copyObject(key: string, source: string): S3Request {
+    const headers: [string, string][] = [["x-amz-copy-source", source]];
+    return request("PUT", this.presign("PUT", key, REQUEST_EXPIRES_SECONDS, [], headers), headers);
+  }
+
+  uploadPartCopy(
+    key: string,
+    partNumber: number,
+    uploadId: string,
+    source: string,
+    start: number,
+    end: number,
+    etag: string | null,
+  ): S3Request {
+    const headers: [string, string][] = [
+      ["x-amz-copy-source", source],
+      ["x-amz-copy-source-range", byteRange(start, end)],
+    ];
+    if (etag !== null) headers.push(["x-amz-copy-source-if-match", etag]);
+    const query: [string, string][] = [
+      ["partNumber", String(partNumber)],
+      ["uploadId", uploadId],
+    ];
+    return request("PUT", this.presign("PUT", key, REQUEST_EXPIRES_SECONDS, query, headers), headers);
   }
 
   headObject(key: string): S3Request {
@@ -219,9 +264,43 @@ function unescapeXml(text: string): string {
     .replace(/&amp;/g, "&");
 }
 
+function byteRange(start: number, end: number): string {
+  return `bytes=${start}-${end - 1}`;
+}
+
+export function copySource(bucketName: string, key: string): string {
+  return `${bucketName}/${encodeKey(key)}`;
+}
+
+export interface UploadedPart {
+  number: number;
+  size: number;
+  etag: string;
+}
+
+export function parsePartsPage(body: string): { parts: UploadedPart[]; nextMarker: number | null } {
+  if (!body.includes("<ListPartsResult")) {
+    throw new AmplifyError(PARSE_ERROR, "the ListParts answer is not valid XML");
+  }
+  const parts = xmlBlocks(body, "Part").map((block) => ({
+    number: Number(xmlText(block, "PartNumber")),
+    size: Number(xmlText(block, "Size")),
+    etag: xmlText(block, "ETag") ?? "",
+  }));
+  const marker = xmlText(body, "IsTruncated") === "true" ? xmlText(body, "NextPartNumberMarker") : null;
+  return { parts, nextMarker: marker === null ? null : Number(marker) };
+}
+
+export function parseCopy(body: string, key: string): string {
+  if (body.includes("<Error>")) throw mapS3Error(200, body, key);
+  const etag = xmlText(body, "ETag");
+  if (etag === null) throw new AmplifyError(PARSE_ERROR, "the copy answer has no ETag");
+  return etag.replaceAll("&#34;", '"');
+}
+
 /** Part byte ranges: 5 MiB parts, larger when 10,000 parts would not cover the upload. */
-export function partRanges(total: number): [number, number][] {
-  const size = Math.max(MIN_PART_SIZE, Math.ceil(total / MAX_PARTS));
+export function partRanges(total: number, minSize = MIN_PART_SIZE): [number, number][] {
+  const size = Math.max(minSize, Math.ceil(total / MAX_PARTS), 1);
   const ranges: [number, number][] = [];
   for (let start = 0; start < total; start += size) ranges.push([start, Math.min(start + size, total)]);
   return ranges;
