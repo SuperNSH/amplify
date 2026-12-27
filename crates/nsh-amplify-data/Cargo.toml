@@ -16,3 +16,7 @@ nsh-amplify-core = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
 url = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }

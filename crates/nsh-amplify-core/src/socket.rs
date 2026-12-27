@@ -339,6 +339,42 @@ mod native {
 #[cfg(all(feature = "native-socket", not(target_arch = "wasm32")))]
 pub use native::NativeSocket;
 
+#[cfg(all(test, feature = "native-socket", not(target_arch = "wasm32")))]
+mod native_tests {
+    use std::future::poll_fn;
+
+    use futures_util::{SinkExt, StreamExt};
+
+    use super::{NativeSocket, Socket};
+
+    #[tokio::test]
+    async fn the_native_socket_sends_and_receives_over_a_real_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let message = socket.next().await.unwrap().unwrap();
+            socket.send(message).await.unwrap();
+            let _ = socket.close(None).await;
+        };
+        let client = async {
+            let mut socket = NativeSocket::new().connect(url, Vec::new()).await.unwrap();
+            socket.send("hello".to_owned()).await.unwrap();
+            let echo = poll_fn(|cx| socket.poll_next(cx)).await;
+            assert_eq!(echo, Ok("hello".to_owned()));
+            assert!(poll_fn(|cx| socket.poll_next(cx)).await.is_err());
+        };
+        tokio::join!(server, client);
+    }
+
+    #[test]
+    fn a_secure_url_needs_a_crypto_provider() {
+        let socket = NativeSocket { provider: None };
+        assert!(socket.connector("wss://example.test").is_err());
+    }
+}
+
 #[derive(Default)]
 struct Inbox {
     opened: bool,
