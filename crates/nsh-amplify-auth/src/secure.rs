@@ -1,0 +1,287 @@
+use nsh_amplify_core::{AmplifyError, LocalFuture};
+
+use crate::store::AsyncKeyValueStore;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use platform::SecureStore;
+
+#[cfg(target_arch = "wasm32")]
+pub struct SecureStore;
+
+#[cfg(target_arch = "wasm32")]
+impl SecureStore {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn unavailable() -> AmplifyError {
+        AmplifyError::from_host_code(
+            "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+            "the web has no secret store; use EngineStore",
+        )
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for SecureStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl AsyncKeyValueStore for SecureStore {
+    fn get<'a>(&'a self, _key: &'a str) -> LocalFuture<'a, Result<Option<String>, AmplifyError>> {
+        Box::pin(async { Err(Self::unavailable()) })
+    }
+
+    fn set<'a>(
+        &'a self,
+        _key: &'a str,
+        _value: String,
+    ) -> LocalFuture<'a, Result<(), AmplifyError>> {
+        Box::pin(async { Err(Self::unavailable()) })
+    }
+
+    fn remove<'a>(&'a self, _key: &'a str) -> LocalFuture<'a, Result<(), AmplifyError>> {
+        Box::pin(async { Err(Self::unavailable()) })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod platform {
+    use std::cell::Cell;
+
+    use nsh_amplify_core::{AmplifyError, LocalFuture, with_timeout};
+    use nsh_secure_storage::{
+        ErrorKind, KeychainAccessibility, ReadOptions, SecureStorage, SecureStorageError,
+        SecureStorageOptions, WriteOptions,
+    };
+
+    use crate::error::STORE_FAILED;
+    use crate::store::AsyncKeyValueStore;
+
+    const TIMEOUT_MS: u64 = 60_000;
+
+    pub struct SecureStore {
+        primary: SecureStorage,
+        fallback: Option<SecureStorage>,
+        use_fallback: Cell<bool>,
+    }
+
+    fn options(data_protection: bool) -> SecureStorageOptions {
+        let mut options = SecureStorageOptions::default();
+        for apple in [
+            &mut options.platform.ios.apple,
+            &mut options.platform.macos.apple,
+        ] {
+            apple.account_name = "nsh_amplify".to_owned();
+            apple.accessibility = KeychainAccessibility::FirstUnlockThisDevice;
+        }
+        options.platform.macos.uses_data_protection_keychain = data_protection;
+        options
+    }
+
+    impl SecureStore {
+        pub fn new() -> Self {
+            // why: macOS refuses the data protection keychain to apps without a keychain entitlement.
+            let fallback = cfg!(target_os = "macos").then(|| SecureStorage::new(options(false)));
+            Self::with_storage(SecureStorage::new(options(true)), fallback)
+        }
+
+        pub fn with_storage(primary: SecureStorage, fallback: Option<SecureStorage>) -> Self {
+            Self {
+                primary,
+                fallback,
+                use_fallback: Cell::new(false),
+            }
+        }
+
+        async fn run<T>(
+            &self,
+            call: impl AsyncFn(SecureStorage) -> Result<T, SecureStorageError>,
+        ) -> Result<T, AmplifyError> {
+            let work = async {
+                if let Some(fallback) = self.fallback {
+                    if self.use_fallback.get() {
+                        return call(fallback).await.map_err(failed);
+                    }
+                    match call(self.primary).await {
+                        Err(error) if error.kind() == ErrorKind::MissingEntitlement => {
+                            self.use_fallback.set(true);
+                            return call(fallback).await.map_err(failed);
+                        }
+                        other => return other.map_err(failed),
+                    }
+                }
+                call(self.primary).await.map_err(failed)
+            };
+            with_timeout(work, TIMEOUT_MS).await
+        }
+    }
+
+    impl Default for SecureStore {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    fn failed(error: SecureStorageError) -> AmplifyError {
+        let mut failed = AmplifyError::new(STORE_FAILED, error.message());
+        failed.native_code = Some(error.code().to_owned());
+        failed
+    }
+
+    impl AsyncKeyValueStore for SecureStore {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> LocalFuture<'a, Result<Option<String>, AmplifyError>> {
+            Box::pin(self.run(async move |store: SecureStorage| {
+                store
+                    .read(key, &ReadOptions::default())
+                    .await
+                    .map(|value| value.map(|value| value.to_string()))
+            }))
+        }
+
+        fn set<'a>(
+            &'a self,
+            key: &'a str,
+            value: String,
+        ) -> LocalFuture<'a, Result<(), AmplifyError>> {
+            Box::pin(async move {
+                self.run(async |store: SecureStorage| {
+                    store
+                        .write(key, Some(&value), &WriteOptions::default())
+                        .await
+                })
+                .await
+            })
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> LocalFuture<'a, Result<(), AmplifyError>> {
+            Box::pin(self.run(async move |store: SecureStorage| {
+                store.write(key, None, &WriteOptions::default()).await
+            }))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::{collections::BTreeMap, sync::Arc};
+
+        use nsh_secure_storage::{Backend, BackendFuture, MemoryBackend, PlatformOptions};
+        use zeroize::Zeroizing;
+
+        use super::*;
+
+        struct Unentitled;
+
+        fn unentitled<'a, T: 'a>() -> BackendFuture<'a, Result<T, SecureStorageError>> {
+            Box::pin(async { Err(SecureStorageError::new(ErrorKind::MissingEntitlement)) })
+        }
+
+        impl Backend for Unentitled {
+            fn store_id(&self, _: &PlatformOptions) -> String {
+                "unentitled".to_owned()
+            }
+
+            fn write<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<(), SecureStorageError>> {
+                unentitled()
+            }
+
+            fn read<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<Option<Zeroizing<String>>, SecureStorageError>>
+            {
+                unentitled()
+            }
+
+            fn contains_key<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<bool, SecureStorageError>> {
+                unentitled()
+            }
+
+            fn delete<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<(), SecureStorageError>> {
+                unentitled()
+            }
+
+            fn read_all<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+            ) -> BackendFuture<'a, Result<BTreeMap<String, Zeroizing<String>>, SecureStorageError>>
+            {
+                unentitled()
+            }
+
+            fn delete_all<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+            ) -> BackendFuture<'a, Result<(), SecureStorageError>> {
+                unentitled()
+            }
+        }
+
+        fn backed(backend: Arc<dyn Backend>) -> SecureStorage {
+            SecureStorage::with_backend(backend, SecureStorageOptions::default())
+        }
+
+        #[test]
+        fn items_stay_on_this_device_and_never_sync() {
+            let options = options(true);
+            for apple in [&options.platform.ios.apple, &options.platform.macos.apple] {
+                assert_eq!(
+                    apple.accessibility,
+                    KeychainAccessibility::FirstUnlockThisDevice
+                );
+                assert!(!apple.synchronizable);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_value_round_trips_and_is_removed() {
+            let store = SecureStore::with_storage(SecureStorage::memory(), None);
+            assert_eq!(store.get("k").await.unwrap(), None);
+            store.set("k", "v".to_owned()).await.unwrap();
+            assert_eq!(store.get("k").await.unwrap().as_deref(), Some("v"));
+            store.remove("k").await.unwrap();
+            assert_eq!(store.get("k").await.unwrap(), None);
+        }
+
+        #[tokio::test]
+        async fn an_unentitled_app_falls_back_to_the_login_keychain() {
+            let fallback = backed(Arc::new(
+                MemoryBackend::with_initial_values(BTreeMap::new()),
+            ));
+            let store = SecureStore::with_storage(backed(Arc::new(Unentitled)), Some(fallback));
+            store.set("k", "v".to_owned()).await.unwrap();
+            assert_eq!(store.get("k").await.unwrap().as_deref(), Some("v"));
+        }
+
+        #[tokio::test]
+        async fn a_refusal_without_a_fallback_is_a_store_failure() {
+            let store = SecureStore::with_storage(backed(Arc::new(Unentitled)), None);
+            let error = store.set("k", "v".to_owned()).await.unwrap_err();
+            assert_eq!(error.code, STORE_FAILED);
+            assert_eq!(
+                error.native_code.as_deref(),
+                Some("ERR_SECURE_STORAGE_MISSING_ENTITLEMENT")
+            );
+        }
+    }
+}

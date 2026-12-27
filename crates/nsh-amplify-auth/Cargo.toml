@@ -19,10 +19,13 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 base64 = { workspace = true }
 num-bigint = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 # wasm32 reads entropy through the nsh-js loader's env.__nsh_random_fill import instead.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = "0.3"
+nsh-secure-storage = "0.5"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+zeroize = "1"

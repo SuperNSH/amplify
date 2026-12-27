@@ -43,7 +43,19 @@ impl SrpClient {
     }
 
     pub fn with_private_key(user_pool_id: &str, private: &[u8]) -> Result<Self, AmplifyError> {
-        let pool_name = pool_name(user_pool_id)?.to_owned();
+        Self::for_group(pool_name(user_pool_id)?.to_owned(), private)
+    }
+
+    pub(crate) fn for_device_group(
+        group_key: &str,
+        random: &dyn RandomSource,
+    ) -> Result<Self, AmplifyError> {
+        let mut private = [0_u8; PRIVATE_KEY_BYTES];
+        random.fill(&mut private)?;
+        Self::for_group(group_key.to_owned(), &private)
+    }
+
+    fn for_group(pool_name: String, private: &[u8]) -> Result<Self, AmplifyError> {
         let a = BigUint::from_bytes_be(private);
         let big_a = g().modpow(&a, &n());
         // An all-zero key gives A = 1, which RFC 5054 rejects like A = 0.
@@ -107,6 +119,28 @@ impl SrpClient {
             timestamp,
             signature: STANDARD.encode(mac.finalize().into_bytes()),
         })
+    }
+}
+
+pub(crate) struct DeviceVerifier {
+    pub verifier: String,
+    pub salt: String,
+}
+
+pub(crate) fn device_verifier(
+    group_key: &str,
+    device_key: &str,
+    password: &str,
+    salt: &[u8],
+) -> DeviceVerifier {
+    let salt = BigUint::from_bytes_be(salt);
+    let identity = hex::encode(Sha256::digest(
+        format!("{group_key}{device_key}:{password}").as_bytes(),
+    ));
+    let x = hash_hex(&format!("{}{identity}", pad_hex(&salt)));
+    DeviceVerifier {
+        verifier: STANDARD.encode(bytes_of(&g().modpow(&x, &n()))),
+        salt: STANDARD.encode(bytes_of(&salt)),
     }
 }
 
@@ -416,6 +450,15 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.code, INVALID_RESPONSE, "{salt} {b} {block}");
         }
+    }
+
+    #[test]
+    fn a_device_verifier_answers_the_device_password_challenge() {
+        let salt = fixed(7, 16);
+        let made = device_verifier("group-1", "device-1", "device-secret", &salt);
+        let server = Server::new("group-1", "device-1", "device-secret", &salt, &fixed(9, 32));
+        assert_eq!(made.verifier, STANDARD.encode(bytes_of(&server.verifier)));
+        assert_eq!(made.salt, STANDARD.encode(bytes_of(&server.salt)));
     }
 
     #[test]
