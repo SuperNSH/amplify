@@ -8,6 +8,8 @@ use crate::files;
 #[class]
 pub struct NativeFiles;
 
+// why: NSH makes a method an instance method only when its first parameter is named `this`.
+#[allow(unused_variables)]
 #[class]
 impl NativeFiles {
     #[allow(clippy::new_without_default)]
@@ -15,13 +17,13 @@ impl NativeFiles {
         NativeFiles
     }
 
-    pub async fn size(_this: Instance<Self>, path: String) -> Result<f64, JsError> {
+    pub async fn size(this: Instance<Self>, path: String) -> Result<f64, JsError> {
         let size = files::len(PathBuf::from(path)).await.map_err(into_js)?;
         Ok(size as f64)
     }
 
     pub async fn read(
-        _this: Instance<Self>,
+        this: Instance<Self>,
         path: String,
         start: f64,
         end: f64,
@@ -32,7 +34,7 @@ impl NativeFiles {
     }
 
     pub async fn resume_point(
-        _this: Instance<Self>,
+        this: Instance<Self>,
         destination: String,
         etag: Option<String>,
         size: f64,
@@ -46,7 +48,7 @@ impl NativeFiles {
     }
 
     pub async fn append(
-        _this: Instance<Self>,
+        this: Instance<Self>,
         destination: String,
         bytes: Vec<u8>,
     ) -> Result<(), JsError> {
@@ -54,7 +56,7 @@ impl NativeFiles {
         files::append(partial, bytes).await.map_err(into_js)
     }
 
-    pub async fn finish(_this: Instance<Self>, destination: String) -> Result<(), JsError> {
+    pub async fn finish(this: Instance<Self>, destination: String) -> Result<(), JsError> {
         let destination = PathBuf::from(destination);
         let (partial, marker) = partial_files(&destination);
         files::finish(partial, destination, marker)
@@ -62,7 +64,7 @@ impl NativeFiles {
             .map_err(into_js)
     }
 
-    pub async fn discard(_this: Instance<Self>, destination: String) -> Result<(), JsError> {
+    pub async fn discard(this: Instance<Self>, destination: String) -> Result<(), JsError> {
         let (partial, marker) = partial_files(Path::new(&destination));
         files::discard(partial, marker).await;
         Ok(())

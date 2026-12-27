@@ -10,6 +10,7 @@ const RESPOND = "AWSCognitoIdentityProviderService.RespondToAuthChallenge";
 const REFRESH = "AWSCognitoIdentityProviderService.GetTokensFromRefreshToken";
 const GET_ID = "AWSCognitoIdentityService.GetId";
 const GET_CREDENTIALS = "AWSCognitoIdentityService.GetCredentialsForIdentity";
+const REVOKE = "AWSCognitoIdentityProviderService.RevokeToken";
 
 export interface Faults {
   respondStatus?: number;
@@ -77,6 +78,8 @@ export class FakeCognito {
         const next = this.issueRefresh();
         return [200, this.authResult(next, this.faults.misnamedRefresh ? "refresh_token" : "RefreshToken")];
       }
+      case REVOKE:
+        return [200, {}];
       case GET_ID:
         return [200, { IdentityId: IDENTITY_ID }];
       case GET_CREDENTIALS:

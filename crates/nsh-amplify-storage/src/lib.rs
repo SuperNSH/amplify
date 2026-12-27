@@ -17,7 +17,8 @@ pub use crate::{
     paths::{ENTITY_ID, Location, StorageSession, check_access, locations, resolve_path},
     storage::{
         AmplifyStorage, CancelToken, DownloadResult, GetUrlOptions, ListOptions, ListOutput,
-        SendFuture, SessionFuture, TransferProgress, UploadOptions, UploadResult, UrlResult,
+        SendFuture, SessionFuture, TransferProgress, UploadIdCallback, UploadOptions, UploadResult,
+        UrlResult,
     },
     wire::{
         CANCELED, COPY_PART_SIZE, CREDENTIALS_EXPIRED, DEFAULT_CHUNK_SIZE, DEFAULT_URL_EXPIRES,

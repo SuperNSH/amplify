@@ -30,6 +30,8 @@ pub struct TransferProgress {
     pub total_bytes: u64,
 }
 
+pub type UploadIdCallback = Rc<dyn Fn(&str)>;
+
 #[derive(Clone, Default)]
 pub struct UploadOptions {
     pub bucket: Option<String>,
@@ -38,7 +40,7 @@ pub struct UploadOptions {
     pub on_progress: Option<Rc<dyn Fn(TransferProgress)>>,
     pub cancel: Option<CancelToken>,
     pub resume_upload_id: Option<String>,
-    pub on_upload_id: Option<Rc<dyn Fn(&str)>>,
+    pub on_upload_id: Option<UploadIdCallback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
