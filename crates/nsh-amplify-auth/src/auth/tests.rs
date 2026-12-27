@@ -14,7 +14,7 @@ use crate::error::{
     CHALLENGE_REQUIRED, CODE_MISMATCH, NO_PENDING_SIGN_IN, NOT_AUTHORIZED, OAUTH_FAILED,
     OAUTH_STATE_MISMATCH, STORE_FAILED, USER_NOT_FOUND,
 };
-use crate::srp::server::Server;
+use crate::srp::{bytes_of, server::Server};
 use crate::store::MemoryStore;
 use crate::wire::fake_jwt;
 
@@ -1400,4 +1400,87 @@ async fn a_token_with_another_nonce_signs_no_one_in() {
         OAUTH_FAILED
     );
     assert_eq!(h.auth.current_user(), None);
+}
+
+#[tokio::test]
+async fn a_remembered_device_answers_device_srp() {
+    enter_runtime!();
+    let h = harness(false, false);
+    let filled = |len: usize| {
+        let mut bytes = vec![0_u8; len];
+        Fixed.fill(&mut bytes).unwrap();
+        bytes
+    };
+    let server = Arc::new(Server::new(
+        "group-1",
+        "device-1",
+        &STANDARD.encode(filled(40)),
+        &filled(16),
+        &[13; 32],
+    ));
+    let mut first = tokens("sub-1", "alice", Some("refresh-1"));
+    first["AuthenticationResult"]["NewDeviceMetadata"] =
+        json!({ "DeviceKey": "device-1", "DeviceGroupKey": "group-1" });
+    expect_srp(&h.net, "Passw0rd!", Some((200, first)));
+    let confirmed = Arc::clone(&server);
+    h.net.expect(
+        "AWSCognitoIdentityProviderService.ConfirmDevice",
+        move |body| {
+            assert_eq!(body["DeviceKey"], "device-1");
+            assert_eq!(
+                body["DeviceSecretVerifierConfig"]["PasswordVerifier"],
+                STANDARD.encode(bytes_of(&confirmed.verifier))
+            );
+            (200, json!({}))
+        },
+    );
+    h.auth.sign_in("alice", "Passw0rd!").await.unwrap();
+    h.net.expect(REVOKE, |_| (200, json!({})));
+    h.auth
+        .sign_out_with(SignOutOptions::default())
+        .await
+        .unwrap();
+
+    expect_srp(
+        &h.net,
+        "Passw0rd!",
+        Some((
+            200,
+            json!({ "ChallengeName": "DEVICE_SRP_AUTH", "Session": "s1" }),
+        )),
+    );
+    let srp_a = Arc::new(Mutex::new(String::new()));
+    let (seen_a, first_server) = (Arc::clone(&srp_a), Arc::clone(&server));
+    h.net.expect(RESPOND, move |body| {
+        assert_eq!(body["ChallengeName"], "DEVICE_SRP_AUTH");
+        let responses = &body["ChallengeResponses"];
+        assert_eq!(responses["DEVICE_KEY"], "device-1");
+        *seen_a.lock().unwrap() = responses["SRP_A"].as_str().unwrap().to_owned();
+        (
+            200,
+            json!({
+                "ChallengeName": "DEVICE_PASSWORD_VERIFIER",
+                "ChallengeParameters": {
+                    "SALT": first_server.salt.to_str_radix(16),
+                    "SRP_B": first_server.big_b.to_str_radix(16),
+                    "SECRET_BLOCK": STANDARD.encode(b"device block"),
+                },
+            }),
+        )
+    });
+    h.net.expect(RESPOND, move |body| {
+        assert_eq!(body["ChallengeName"], "DEVICE_PASSWORD_VERIFIER");
+        let responses = &body["ChallengeResponses"];
+        assert_eq!(
+            responses["PASSWORD_CLAIM_SIGNATURE"],
+            server.expected_signature(
+                &srp_a.lock().unwrap(),
+                responses["PASSWORD_CLAIM_SECRET_BLOCK"].as_str().unwrap(),
+                responses["TIMESTAMP"].as_str().unwrap(),
+            )
+        );
+        (200, tokens("sub-1", "alice", Some("refresh-2")))
+    });
+    h.auth.sign_in("alice", "Passw0rd!").await.unwrap();
+    assert!(h.net.drained());
 }

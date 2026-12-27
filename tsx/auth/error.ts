@@ -17,6 +17,16 @@ export const AUTH_CODES = {
   internalError: "auth/internal-error",
   requestFailed: "auth/request-failed",
   storeFailed: "auth/store-failed",
+  challengeRequired: "auth/challenge-required",
+  noPendingSignIn: "auth/no-pending-sign-in",
+  codeMismatch: "auth/code-mismatch",
+  codeExpired: "auth/code-expired",
+  codeDeliveryFailed: "auth/code-delivery-failed",
+  usernameExists: "auth/username-exists",
+  aliasExists: "auth/alias-exists",
+  invalidPassword: "auth/invalid-password",
+  oauthFailed: "auth/oauth-failed",
+  oauthStateMismatch: "auth/oauth-state-mismatch",
 } as const;
 
 /** A refresh that fails with one of these means the session is gone server-side
@@ -56,6 +66,19 @@ export function wireError(status: number, wireType: string | null): AmplifyError
         return [AUTH_CODES.resourceNotFound, "the pool, client or identity does not exist"];
       case "InternalErrorException":
         return [AUTH_CODES.internalError, "Cognito failed internally"];
+      case "CodeMismatchException":
+      case "EnableSoftwareTokenMFAException":
+        return [AUTH_CODES.codeMismatch, "the code is wrong"];
+      case "ExpiredCodeException":
+        return [AUTH_CODES.codeExpired, "the code has expired"];
+      case "CodeDeliveryFailureException":
+        return [AUTH_CODES.codeDeliveryFailed, "Cognito could not send the code"];
+      case "UsernameExistsException":
+        return [AUTH_CODES.usernameExists, "the username is taken"];
+      case "AliasExistsException":
+        return [AUTH_CODES.aliasExists, "the email or phone number is already in use"];
+      case "InvalidPasswordException":
+        return [AUTH_CODES.invalidPassword, "the password does not meet the pool's policy"];
       default:
         if (status >= 500) return [AUTH_CODES.internalError, "Cognito failed internally"];
         return [AUTH_CODES.requestFailed, "Cognito refused the request"];

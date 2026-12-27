@@ -2,6 +2,9 @@
   "name": "nsh-amplify",
   "version": "0.1.0",
   "nsh": ">=0.11.1",
+  "dependencies": {
+    "nsh-amplify-auth": { "path": "crates/nsh-amplify-auth" }
+  },
   "exports": {
     "nsh-amplify": "tsx/index.ts",
     "nsh-amplify/core": "tsx/core/index.ts",

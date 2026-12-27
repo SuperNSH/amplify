@@ -8,10 +8,10 @@ import { civilFromDays } from "../core/sigv4";
 import { AUTH_CODES } from "./error";
 import type { RandomSource } from "./random";
 
-const N = BigInt(
+export const N = BigInt(
   "0xFFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E24FA074E5AB3143DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF",
 );
-const G = 2n;
+export const G = 2n;
 const PRIVATE_KEY_BYTES = 128;
 const HKDF_INFO = concat(utf8("Caldera Derived Key"), new Uint8Array([1]));
 
@@ -39,7 +39,16 @@ export class SrpClient {
   }
 
   static withPrivateKey(userPoolId: string, privateKey: Uint8Array): SrpClient {
-    const name = poolName(userPoolId);
+    return SrpClient.withGroup(poolName(userPoolId), privateKey);
+  }
+
+  static forDeviceGroup(groupKey: string, random: RandomSource): SrpClient {
+    const bytes = new Uint8Array(PRIVATE_KEY_BYTES);
+    random.fill(bytes);
+    return SrpClient.withGroup(groupKey, bytes);
+  }
+
+  private static withGroup(name: string, privateKey: Uint8Array): SrpClient {
     const a = bigOf(privateKey);
     const bigA = modPow(G, a, N);
     // An all-zero key gives A = 1, which RFC 5054 rejects like A = 0.
@@ -80,6 +89,18 @@ export class SrpClient {
   }
 }
 
+export function deviceVerifier(
+  groupKey: string,
+  deviceKey: string,
+  password: string,
+  salt: Uint8Array,
+): { verifier: string; salt: string } {
+  const saltValue = bigOf(salt);
+  const identity = toHex(sha256(utf8(`${groupKey}${deviceKey}:${password}`)));
+  const x = hashHex(padHex(saltValue) + identity);
+  return { verifier: base64Encode(bytesOf(modPow(G, x, N))), salt: base64Encode(bytesOf(saltValue)) };
+}
+
 /** The pool name is the part of the pool id after `_` (`us-east-1_AbC` -> `AbC`). */
 export function poolName(userPoolId: string): string {
   const at = userPoolId.indexOf("_");
@@ -112,15 +133,15 @@ export function hashPadded(...values: bigint[]): bigint {
   return hashHex(values.map(padHex).join(""));
 }
 
-function hashHex(hex: string): bigint {
+export function hashHex(hex: string): bigint {
   return bigOf(sha256(fromHex(hex) as Uint8Array));
 }
 
-function bytesOf(value: bigint): Uint8Array {
+export function bytesOf(value: bigint): Uint8Array {
   return fromHex(padHex(value)) as Uint8Array;
 }
 
-function hkdf(ikm: Uint8Array, salt: Uint8Array): Uint8Array {
+export function hkdf(ikm: Uint8Array, salt: Uint8Array): Uint8Array {
   const prk = hmacSha256(salt, ikm);
   return hmacSha256(prk, HKDF_INFO).slice(0, 16);
 }
