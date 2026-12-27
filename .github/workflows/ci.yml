@@ -16,6 +16,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # why: debug info fills the runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  NSH_VERSION: v0.11.1
+  LINUX_PACKAGES: dbus dbus-user-session gnome-keyring libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev clang llvm
 
 jobs:
   format:
@@ -28,6 +32,8 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - run: cargo fmt --check
+        working-directory: examples/rust-smoke
 
   rust:
     name: rust (${{ matrix.os }})
@@ -45,6 +51,10 @@ jobs:
           components: clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
+      - name: The native socket
+        run: |
+          cargo clippy -p nsh-amplify-core --features native-socket --all-targets -- -D warnings
+          cargo test -p nsh-amplify-core --features native-socket
 
   package:
     runs-on: ubuntu-latest
@@ -98,6 +108,12 @@ jobs:
             echo "::error::read time from nsh_core::time::unix_ms() or take unix_ms as a parameter"
             exit 1
           fi
+      - name: Package versions agree
+        run: |
+          crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "nsh-amplify-core") | .version')
+          for file in nsh.json tsx/nsh.json; do
+            [ "$(jq -r .version "$file")" = "$crate" ] || { echo "::error::$file does not name version $crate"; exit 1; }
+          done
       - name: NSH versions and export maps agree
         run: |
           # README, both nsh.json manifests and the nsh-* crates must name one NSH version.
@@ -125,3 +141,137 @@ jobs:
       - name: bun test
         working-directory: tsx
         run: bun test
+
+  app:
+    name: app (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-ios,aarch64-apple-ios-sim' || '' }}
+          components: clippy
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      - name: Install NSH
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install NSH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Check, build and test the smoke app
+        shell: bash
+        working-directory: examples/smoke
+        run: |
+          cp ../../fixtures/amplify_outputs.json .
+          nsh check
+          nsh build
+          nsh test
+      - name: Check and build the device check
+        shell: bash
+        working-directory: examples/device-check
+        run: |
+          nsh check
+          nsh build
+      - name: Persisted sign-in and signed-in storage against a real Secret Service
+        if: runner.os == 'Linux'
+        run: |
+          dbus-run-session -- sh -ec '
+            printf "%s" throwaway | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            (cd examples/device-check && nsh test)
+            (cd examples/rust-smoke && cargo test)'
+      - name: Use a throwaway keychain
+        if: runner.os == 'macOS'
+        run: |
+          keychain="$RUNNER_TEMP/throwaway.keychain-db"
+          security create-keychain -p "" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+      - name: Persisted sign-in and signed-in storage against the platform's secret store
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          (cd examples/device-check && nsh test)
+          (cd examples/rust-smoke && cargo test)
+      - name: The crates build for iOS
+        if: runner.os == 'macOS'
+        run: cargo clippy --workspace --target aarch64-apple-ios --target aarch64-apple-ios-sim -- -D warnings
+      - name: Persisted sign-in on an iOS simulator
+        if: runner.os == 'macOS'
+        run: |
+          (cd examples/smoke && nsh package App.tsx --target ios-simulator --out "$RUNNER_TEMP/smoke")
+          (cd examples/device-check && nsh package App.tsx --target ios-simulator --out "$RUNNER_TEMP/device-check")
+          udid=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          devices = json.load(sys.stdin)['devices']
+          print(next(d['udid'] for runtime, items in sorted(devices.items(), reverse=True) if 'iOS' in runtime for d in items if 'iPhone' in d['name']))")
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid"
+          examples/device-check/run-ios.sh "$udid" "$RUNNER_TEMP"/device-check/*.app
+
+  android:
+    name: android (API ${{ matrix.api }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30, 35]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+          components: clippy
+      - name: Install Linux packages
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      - name: Install NSH
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: The crates build for Android
+        if: matrix.api == 35
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
+          cargo clippy --workspace --target aarch64-linux-android -- -D warnings
+      - name: Package the smoke app
+        if: matrix.api == 35
+        working-directory: examples/smoke
+        run: |
+          cp ../../fixtures/amplify_outputs.json .
+          nsh package App.tsx --target android --abi arm64-v8a --out "$RUNNER_TEMP/smoke"
+      - name: Package the device check
+        working-directory: examples/device-check
+        run: nsh package App.tsx --target android --abi x86_64 --out "$RUNNER_TEMP/device-check"
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Persisted sign-in on an emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          script: examples/device-check/run-android.sh ${{ runner.temp }}/device-check
