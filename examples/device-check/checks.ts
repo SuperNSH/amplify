@@ -6,6 +6,7 @@ import {
   type HttpRequest,
   type HttpResponse,
   nowUnixMs,
+  toAmplifyError,
   withTimeout,
 } from "nsh-amplify/core";
 import { Auth, EngineStore, SecureStore, sessionKey } from "nsh-amplify/auth";
@@ -126,6 +127,14 @@ export async function deviceCheck(passed: (line: string) => void): Promise<1 | 2
   };
 
   expect(await secure.available(), "this platform has no secure store");
+  const probe = `${KEY}.probe`;
+  try {
+    await secure.set(probe, "probe");
+    expect((await secure.get(probe)) === "probe", "the value read back differs");
+    await secure.remove(probe);
+  } catch (thrown) {
+    throw new AmplifyError(CORE_CODES.invalidArgument, `secure store round trip: ${toAmplifyError(thrown).toString()}`);
+  }
   const stored = await engine.get(KEY);
   if (stored === null || stored === "") {
     await engine.set(

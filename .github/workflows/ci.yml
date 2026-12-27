@@ -202,12 +202,20 @@ jobs:
           security unlock-keychain -p "" "$keychain"
           security list-keychains -d user -s "$keychain"
           security default-keychain -d user -s "$keychain"
-      - name: Persisted sign-in and signed-in storage against the platform's secret store
-        if: runner.os != 'Linux'
-        shell: bash
+      - name: Persisted sign-in and signed-in storage against the Keychain
+        if: runner.os == 'macOS'
         run: |
           (cd examples/device-check && nsh test)
           (cd examples/rust-smoke && cargo test)
+      - name: Persisted sign-in and signed-in storage in a Windows app, over two launches
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash examples/device-check/run-desktop.sh
+      - name: Persisted sign-in and signed-in storage in Rust against Credential Manager
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: examples/rust-smoke
+        run: cargo test
       - name: The crates build for iOS
         if: runner.os == 'macOS'
         run: cargo clippy --workspace --target aarch64-apple-ios --target aarch64-apple-ios-sim -- -D warnings

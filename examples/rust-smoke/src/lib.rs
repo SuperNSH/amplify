@@ -21,7 +21,10 @@ pub fn SmokeScreen() -> impl IntoElement {
         spawn(async move {
             match smoke().await {
                 Ok(()) => status.set("passed".to_owned()),
-                Err(error) => status.set(format!("failed {}: {}", error.code, error.message)),
+                Err(error) => status.set(format!(
+                    "failed {} {:?}: {}",
+                    error.code, error.native_code, error.message
+                )),
             }
         })
     });
@@ -154,6 +157,13 @@ async fn smoke() -> Result<(), AmplifyError> {
         Auth::with_secure_store(app.clone(), secure.clone(), engine.clone(), env)
     };
 
+    let probe = format!("{key}.probe");
+    secure.set(&probe, "probe".to_owned()).await?;
+    expect(
+        secure.get(&probe).await?.as_deref() == Some("probe"),
+        "the secure store returned another value",
+    )?;
+    secure.remove(&probe).await?;
     secure.remove(&key).await?;
     let old = json!({
         "v": 1,
@@ -198,10 +208,10 @@ async fn smoke() -> Result<(), AmplifyError> {
     let storage = AmplifyStorage::from_outputs(app.outputs())?
         .with_auth(restarted.clone())
         .with_transport(move |request: HttpRequest| -> SendFuture {
-            if request.method == "PUT" {
-                if let HttpBody::Bytes(bytes) = &request.body {
-                    stored.replace(bytes.clone());
-                }
+            if request.method == "PUT"
+                && let HttpBody::Bytes(bytes) = &request.body
+            {
+                stored.replace(bytes.clone());
             }
             let headers = vec![("etag".to_owned(), "\"e\"".to_owned())];
             let response = answer(200, headers, stored.borrow().clone());
