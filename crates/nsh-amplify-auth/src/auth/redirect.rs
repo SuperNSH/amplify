@@ -283,6 +283,10 @@ impl Auth {
     }
 }
 
+fn failed(message: &str) -> AmplifyError {
+    AmplifyError::new(OAUTH_FAILED, message)
+}
+
 pub(super) fn logout_url(config: &AuthOutputs) -> Option<String> {
     let oauth = config.oauth.as_ref()?;
     let uri = pick_redirect(&oauth.redirect_sign_out_uri).ok()?;

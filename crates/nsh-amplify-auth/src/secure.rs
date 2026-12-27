@@ -1,5 +1,7 @@
+#[cfg(target_arch = "wasm32")]
 use nsh_amplify_core::{AmplifyError, LocalFuture};
 
+#[cfg(target_arch = "wasm32")]
 use crate::store::AsyncKeyValueStore;
 
 #[cfg(not(target_arch = "wasm32"))]

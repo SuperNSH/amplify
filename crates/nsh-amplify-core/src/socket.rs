@@ -458,7 +458,7 @@ impl SocketConnection for TransportConnection {
     fn send(&mut self, text: String) -> LocalFuture<'_, Result<(), AmplifyError>> {
         let sent = self
             .task
-            .send(WebSocketData::Text(text.into()))
+            .send(WebSocketData::Text(text))
             .map_err(|_| AmplifyError::new(NETWORK, "the WebSocket could not send"));
         Box::pin(async move { sent })
     }
