@@ -243,7 +243,7 @@ mod native {
             }
         }
 
-        fn connector(&self, url: &str) -> Result<Connector, AmplifyError> {
+        pub(super) fn connector(&self, url: &str) -> Result<Connector, AmplifyError> {
             if url.starts_with("ws://") {
                 return Ok(Connector::Plain);
             }
