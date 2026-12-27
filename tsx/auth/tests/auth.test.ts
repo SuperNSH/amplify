@@ -841,6 +841,24 @@ describe("hosted UI", () => {
     expect((await signingIn)?.username).toBe("alice");
     expect(browser.listeners.size).toBe(0);
   });
+
+  test("a second hosted sign-in replaces the first", async () => {
+    const h = hosted();
+    const first = codeOf(h.auth.signInWithRedirect());
+    for (let i = 0; i < 20 && browser.opened.length === 0; i++) await tick();
+    const second = h.auth.signInWithRedirect();
+    for (let i = 0; i < 20 && browser.opened.length === 1; i++) await tick();
+    expect(browser.listeners.size).toBe(1);
+    expect(await first).toBe(AUTH_CODES.oauthFailed);
+    const url = new URL(browser.opened[1]);
+    h.net.expect(TOKEN_URL, () => [200, grant(url.searchParams.get("nonce") as string)]);
+    for (const listener of browser.listeners) {
+      listener({ url: `myapp://signin/?code=abc&state=${url.searchParams.get("state")}` });
+    }
+    expect((await second)?.username).toBe("alice");
+    expect(h.net.steps).toEqual([]);
+    expect(browser.listeners.size).toBe(0);
+  });
 });
 
 describe("retries", () => {

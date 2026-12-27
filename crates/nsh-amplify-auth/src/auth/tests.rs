@@ -190,6 +190,38 @@ impl crate::auth::Browser for Opened {
     }
 }
 
+#[derive(Default)]
+struct Links {
+    opened: std::cell::RefCell<Vec<String>>,
+    waiting: std::cell::RefCell<Vec<tokio::sync::oneshot::Sender<String>>>,
+}
+
+impl Links {
+    fn deliver(&self, link: &str) {
+        for waiting in self.waiting.borrow_mut().drain(..) {
+            let _ = waiting.send(link.to_owned());
+        }
+    }
+}
+
+impl crate::auth::Browser for Links {
+    fn open(&self, url: String) -> LocalFuture<'static, bool> {
+        self.opened.borrow_mut().push(url);
+        Box::pin(async { true })
+    }
+
+    fn next_redirect(&self, _scheme: String) -> LocalFuture<'static, String> {
+        let (sender, link) = tokio::sync::oneshot::channel();
+        self.waiting.borrow_mut().push(sender);
+        Box::pin(async move {
+            match link.await {
+                Ok(link) => link,
+                Err(_) => std::future::pending().await,
+            }
+        })
+    }
+}
+
 fn outputs(identity_pool: bool, guests: bool) -> JsonValue {
     let mut auth = json!({
         "aws_region": "us-east-1",
@@ -1390,6 +1422,49 @@ async fn hosted_ui_sign_in_checks_state_and_nonce_and_uses_pkce() {
         h.auth.handle_redirect(&link).await.unwrap_err().code,
         NO_PENDING_SIGN_IN
     );
+}
+
+#[tokio::test]
+async fn a_second_hosted_sign_in_replaces_the_first() {
+    enter_runtime!();
+    let mut h = harness_with(oauth_outputs(), Arc::new(Device::default()));
+    let browser = Rc::new(Links::default());
+    h.auth = h.auth.with_browser(browser.clone());
+    let mut first = Box::pin(
+        h.auth
+            .sign_in_with_redirect(SignInWithRedirectOptions::default()),
+    );
+    assert!(poll_once(&mut first).await.is_none());
+    let mut second = Box::pin(
+        h.auth
+            .sign_in_with_redirect(SignInWithRedirectOptions::default()),
+    );
+    assert!(poll_once(&mut second).await.is_none());
+
+    let older = poll_once(&mut first).await.expect("the older sign-in ends");
+    let error = older.unwrap_err();
+    assert_eq!(error.code, OAUTH_FAILED);
+    assert_eq!(error.message, "a newer sign-in replaced this one");
+
+    let url = browser.opened.borrow()[1].clone();
+    let nonce = query(&url, "nonce");
+    h.net.expect(TOKEN_URL, move |_| {
+        (
+            200,
+            json!({
+                "access_token": fake_jwt(&json!({ "sub": "sub-1", "username": "alice" })),
+                "id_token": id_token(&nonce),
+                "refresh_token": "refresh-oauth",
+                "expires_in": 3600,
+            }),
+        )
+    });
+    browser.deliver(&format!(
+        "myapp://signin/?code=abc&state={}",
+        query(&url, "state")
+    ));
+    assert_eq!(second.await.unwrap().unwrap().username, "alice");
+    assert!(h.net.drained());
 }
 
 #[tokio::test]

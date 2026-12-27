@@ -1,4 +1,9 @@
-use std::rc::Rc;
+use std::{
+    future::{Future, poll_fn},
+    pin::Pin,
+    rc::Rc,
+    task::Poll,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nsh_amplify_core::{
@@ -7,6 +12,7 @@ use nsh_amplify_core::{
 };
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 
 use super::{Auth, AuthUser, expiry};
 use crate::error::{
@@ -100,7 +106,15 @@ impl Auth {
         &self,
         options: SignInWithRedirectOptions,
     ) -> Result<Option<AuthUser>, AmplifyError> {
+        let (newest, mut replaced) = oneshot::channel::<()>();
+        self.redirect_wait.replace(Some(newest));
         let url = self.authorize_url(&options).await?;
+        if unless_replaced(&mut replaced, std::future::ready(()))
+            .await
+            .is_none()
+        {
+            return Err(replaced_by_newer());
+        }
         let redirect_uri = match &options.redirect_uri {
             Some(uri) => uri.clone(),
             None => pick_redirect(&self.oauth()?.redirect_sign_in_uri)?,
@@ -117,7 +131,9 @@ impl Auth {
         let timeout = options.timeout_ms.unwrap_or(REDIRECT_TIMEOUT_MS);
         let wait = async {
             while let Some(link) = incoming.take() {
-                let link = link.await;
+                let Some(link) = unless_replaced(&mut replaced, link).await else {
+                    return Err(replaced_by_newer());
+                };
                 incoming = Some(browser.next_redirect(scheme.to_owned()));
                 match self.handle_redirect(&link).await {
                     Err(error) if error.code == OAUTH_STATE_MISMATCH => {}
@@ -285,6 +301,24 @@ impl Auth {
 
 fn failed(message: &str) -> AmplifyError {
     AmplifyError::new(OAUTH_FAILED, message)
+}
+
+fn replaced_by_newer() -> AmplifyError {
+    failed("a newer sign-in replaced this one")
+}
+
+/// The output of `future`, or `None` once the sender of `replaced` is gone.
+async fn unless_replaced<F: Future + Unpin>(
+    replaced: &mut oneshot::Receiver<()>,
+    mut future: F,
+) -> Option<F::Output> {
+    poll_fn(|cx| {
+        if Pin::new(&mut *replaced).poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Pin::new(&mut future).poll(cx).map(Some)
+    })
+    .await
 }
 
 pub(super) fn logout_url(config: &AuthOutputs) -> Option<String> {

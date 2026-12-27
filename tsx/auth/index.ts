@@ -177,6 +177,7 @@ export class Auth extends AccountOps implements SessionProvider {
   private epoch = 0;
   #credentials: CachedCredentials | null = null;
   private signingIn = false;
+  private replaceRedirectWait: (() => void) | null = null;
   private refreshing: Flight<StoredSession> | null = null;
   private identifying: (Flight<CachedCredentials> & { userId: string | null }) | null = null;
   /** Session-record writes run one after another, so the device ends in the order memory did. */
@@ -627,7 +628,23 @@ export class Auth extends AccountOps implements SessionProvider {
   /** Opens the hosted UI. Resolves the user once the app's URL scheme gets the redirect, or null
    * for an http(s) redirect, where the page that loads calls `handleRedirect`. */
   async signInWithRedirect(options: SignInWithRedirectOptions = {}): Promise<AuthUser | null> {
+    this.replaceRedirectWait?.();
+    let replaced = false;
+    let handling = 0;
+    let stop: () => void = () => undefined;
+    let giveUp: () => void = () => undefined;
+    const newer = new Promise<never>((_, reject) => {
+      giveUp = () => reject(oauthFailed("a newer sign-in replaced this one"));
+    });
+    newer.catch(() => undefined);
+    const replace = () => {
+      replaced = true;
+      stop();
+      if (handling === 0) giveUp();
+    };
+    this.replaceRedirectWait = replace;
     const url = await this.authorizeUrl(options);
+    if (replaced) return newer;
     const redirectUri = options.redirectUri ?? pickRedirect(this.oauth().redirectSignInUri, isWeb());
     const colon = redirectUri.indexOf(":");
     if (colon < 0) throw oauthFailed("the redirect URI has no scheme");
@@ -636,19 +653,21 @@ export class Auth extends AccountOps implements SessionProvider {
       if (!(await this.env.browser.open(url))) throw oauthFailed("no browser could be opened");
       return null;
     }
-    let stop: () => void = () => undefined;
     const arrived = new Promise<AuthUser>((resolve, reject) => {
       stop = this.env.browser.onRedirect((link) => {
-        if (!link.startsWith(`${scheme}:`)) return;
+        if (replaced || !link.startsWith(`${scheme}:`)) return;
+        handling += 1;
         this.handleRedirect(link).then(resolve, (thrown) => {
+          handling -= 1;
           if (toAmplifyError(thrown).code !== AUTH_CODES.oauthStateMismatch) reject(thrown);
+          else if (replaced && handling === 0) giveUp();
         });
       });
     });
     arrived.catch(() => undefined);
     try {
       if (!(await this.env.browser.open(url))) throw oauthFailed("no browser could be opened");
-      return await withTimeout(arrived, options.timeoutMs ?? REDIRECT_TIMEOUT_MS);
+      return await withTimeout(Promise.race([arrived, newer]), options.timeoutMs ?? REDIRECT_TIMEOUT_MS);
     } finally {
       stop();
     }
