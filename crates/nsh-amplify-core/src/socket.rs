@@ -257,41 +257,33 @@ mod native {
     };
 
     pub struct NativeSocket {
-        pub(super) provider: Option<Arc<CryptoProvider>>,
-    }
-
-    impl Default for NativeSocket {
-        fn default() -> Self {
-            Self {
-                provider: CryptoProvider::get_default().cloned(),
-            }
-        }
+        provider: Arc<CryptoProvider>,
     }
 
     impl NativeSocket {
-        pub fn new() -> Self {
-            Self::default()
+        pub fn new() -> Result<Self, AmplifyError> {
+            CryptoProvider::get_default()
+                .cloned()
+                .map(Self::with_provider)
+                .ok_or_else(|| {
+                    AmplifyError::new(
+                        INVALID_ARGUMENT,
+                        "no rustls CryptoProvider is installed; call CryptoProvider::install_default or use NativeSocket::with_provider",
+                    )
+                })
         }
 
         pub fn with_provider(provider: Arc<CryptoProvider>) -> Self {
-            Self {
-                provider: Some(provider),
-            }
+            Self { provider }
         }
 
         pub(super) fn connector(&self, url: &str) -> Result<Connector, AmplifyError> {
             if url.starts_with("ws://") {
                 return Ok(Connector::Plain);
             }
-            let provider = self.provider.clone().ok_or_else(|| {
-                AmplifyError::new(
-                    INVALID_ARGUMENT,
-                    "no rustls crypto provider; use NativeSocket::with_provider",
-                )
-            })?;
             let mut roots = RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = ClientConfig::builder_with_provider(provider)
+            let config = ClientConfig::builder_with_provider(Arc::clone(&self.provider))
                 .with_safe_default_protocol_versions()
                 .map_err(|_| {
                     AmplifyError::new(INVALID_ARGUMENT, "the crypto provider has no TLS version")
@@ -377,11 +369,50 @@ pub use native::NativeSocket;
 
 #[cfg(all(test, feature = "native-socket", not(target_arch = "wasm32")))]
 mod native_tests {
-    use std::future::poll_fn;
+    use std::{future::poll_fn, sync::Arc};
 
     use futures_util::{SinkExt, StreamExt};
+    use rustls::{
+        crypto::{
+            CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms,
+        },
+        pki_types::PrivateKeyDer,
+        sign::SigningKey,
+    };
 
     use super::{NativeSocket, Socket};
+    use crate::error::INVALID_ARGUMENT;
+
+    #[derive(Debug)]
+    struct Unused;
+
+    impl SecureRandom for Unused {
+        fn fill(&self, _: &mut [u8]) -> Result<(), GetRandomFailed> {
+            Err(GetRandomFailed)
+        }
+    }
+
+    impl KeyProvider for Unused {
+        fn load_private_key(
+            &self,
+            _: PrivateKeyDer<'static>,
+        ) -> Result<Arc<dyn SigningKey>, rustls::Error> {
+            Err(rustls::Error::General(String::new()))
+        }
+    }
+
+    fn without_tls() -> NativeSocket {
+        NativeSocket::with_provider(Arc::new(CryptoProvider {
+            cipher_suites: Vec::new(),
+            kx_groups: Vec::new(),
+            signature_verification_algorithms: WebPkiSupportedAlgorithms {
+                all: &[],
+                mapping: &[],
+            },
+            secure_random: &Unused,
+            key_provider: &Unused,
+        }))
+    }
 
     #[tokio::test]
     async fn the_native_socket_sends_and_receives_over_a_real_server() {
@@ -395,7 +426,7 @@ mod native_tests {
             let _ = socket.close(None).await;
         };
         let client = async {
-            let mut socket = NativeSocket::new().connect(url, Vec::new()).await.unwrap();
+            let mut socket = without_tls().connect(url, Vec::new()).await.unwrap();
             socket.send("hello".to_owned()).await.unwrap();
             let echo = poll_fn(|cx| socket.poll_next(cx)).await;
             assert_eq!(echo, Ok("hello".to_owned()));
@@ -405,9 +436,16 @@ mod native_tests {
     }
 
     #[test]
-    fn a_secure_url_needs_a_crypto_provider() {
-        let socket = NativeSocket { provider: None };
-        assert!(socket.connector("wss://example.test").is_err());
+    fn a_new_socket_names_the_missing_crypto_provider() {
+        let Err(error) = NativeSocket::new() else {
+            panic!("no test installs a crypto provider");
+        };
+        assert_eq!(error.code, INVALID_ARGUMENT);
+        assert!(
+            error.message.contains("CryptoProvider"),
+            "{}",
+            error.message
+        );
     }
 }
 
