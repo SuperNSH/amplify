@@ -10,6 +10,9 @@ authors.workspace = true
 keywords = ["nshm", "nsh", "aws", "amplify", "sigv4"]
 include = ["/Cargo.toml", "/src/**"]
 
+[features]
+native-socket = ["dep:tokio-tungstenite", "dep:tokio", "dep:rustls", "dep:webpki-roots", "dep:futures-util"]
+
 [dependencies]
 nsh-core = { workspace = true }
 serde_json = { workspace = true }
@@ -17,5 +20,14 @@ hmac = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", default-features = false, features = ["net"], optional = true }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }

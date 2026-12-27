@@ -8,6 +8,7 @@ pub mod redact;
 pub mod retry;
 pub mod session;
 pub mod sigv4;
+pub mod socket;
 pub mod transport;
 
 pub use crate::{

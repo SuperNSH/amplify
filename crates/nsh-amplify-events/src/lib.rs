@@ -4,14 +4,16 @@ pub mod auth;
 pub mod client;
 pub mod endpoint;
 pub mod error;
+pub mod live;
 pub mod publish;
 pub mod realtime;
 pub mod validate;
 
 pub use crate::{
     auth::{AuthMode, Authorization},
-    client::{EventsClient, EventsConfig},
+    client::{EventsClient, EventsConfig, HttpSend, REQUEST_TIMEOUT_MS},
     endpoint::{EventsEndpoint, SocketRequest, connect_request},
+    live::{ChannelHandlers, EventsRealtime, EventsSubscription, ReconnectOptions, RefreshAuth},
     publish::{
         PublishFailure, PublishResult, PublishSuccess, build_publish_request,
         parse_publish_response, publish,
