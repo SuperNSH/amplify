@@ -46,7 +46,7 @@ pub async fn with_timeout<T>(
 }
 
 pub fn now_unix_ms() -> i64 {
-    nsh_core::time::unix_ms() as i64
+    nsh_core::time::unix_ms() as i64 + crate::retry::clock_offset_ms()
 }
 
 pub(crate) fn check_headers(headers: &[(String, String)]) -> Result<(), AmplifyError> {
