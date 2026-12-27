@@ -1,4 +1,5 @@
 import { AmplifyError, CORE_CODES } from "../core/error";
+import { DEFAULT_RETRY, type HttpSend, REQUEST_TIMEOUT_MS, type RetryPolicy, sendBounded } from "../core/retry";
 import { type HttpRequest, nowUnixMs, send } from "../core/transport";
 import { type Authorization, httpHeaders } from "./auth";
 import type { EventsEndpoint } from "./endpoint";
@@ -121,12 +122,25 @@ export function parsePublishResponse(status: number, body: string): PublishResul
   return publishResult(object);
 }
 
+export interface RequestOptions {
+  send?: HttpSend;
+  requestTimeoutMs?: number;
+  retry?: RetryPolicy;
+}
+
 export async function publish(
   endpoint: EventsEndpoint,
   channel: string,
   events: unknown[],
   auth: Authorization,
+  options: RequestOptions = {},
 ): Promise<PublishResult> {
-  const response = await send(buildPublishRequest(endpoint, channel, events, auth, nowUnixMs()));
+  const response = await sendBounded(
+    options.send ?? send,
+    () => buildPublishRequest(endpoint, channel, events, auth, nowUnixMs()),
+    options.retry ?? DEFAULT_RETRY,
+    "throttled",
+    options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
+  );
   return parsePublishResponse(response.status, response.text);
 }

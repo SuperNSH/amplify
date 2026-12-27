@@ -1,5 +1,7 @@
-import { CORE_CODES, toAmplifyError } from "./error";
-import { clockOffsetMs, type HttpResponse, setClockOffsetMs } from "./transport";
+import { AmplifyError, CORE_CODES, toAmplifyError } from "./error";
+import { clockOffsetMs, type HttpRequest, type HttpResponse, setClockOffsetMs, withTimeout } from "./transport";
+
+export const REQUEST_TIMEOUT_MS = 30_000;
 
 const SKEW_THRESHOLD_MS = 4 * 60 * 1000;
 
@@ -93,5 +95,26 @@ export async function sendWithRetry(
     }
     await new Promise((resolve) => setTimeout(resolve, retryDelayMs(policy, tries)));
     tries += 1;
+  }
+}
+
+export type HttpSend = (request: HttpRequest) => Promise<HttpResponse>;
+
+export async function sendBounded(
+  transport: HttpSend,
+  build: () => HttpRequest,
+  policy: RetryPolicy,
+  retry: Retry,
+  timeoutMs: number,
+): Promise<HttpResponse> {
+  const controller = new AbortController();
+  const attempt = async () => {
+    if (controller.signal.aborted) throw new AmplifyError(CORE_CODES.hostError, "the request was abandoned");
+    return transport({ ...build(), signal: controller.signal });
+  };
+  try {
+    return await withTimeout(sendWithRetry(policy, retry, attempt), timeoutMs);
+  } finally {
+    controller.abort();
   }
 }

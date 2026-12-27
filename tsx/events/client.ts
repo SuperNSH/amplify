@@ -1,11 +1,14 @@
 import type { EventsOutputs } from "../core/config";
 import { AmplifyError, CORE_CODES, toAmplifyError } from "../core/error";
+import { backoffMs, type ReconnectOptions, reconnectPolicy } from "../core/reconnect";
+import { REQUEST_TIMEOUT_MS } from "../core/retry";
+import type { SessionProvider } from "../core/session";
 import { nowUnixMs, withTimeout } from "../core/transport";
 import { type AuthMode, type Authorization, parseAuthMode } from "./auth";
 import { type EventsEndpoint, connectRequest, eventsEndpoint } from "./endpoint";
 import { EVENTS_CODES } from "./error";
-import { type PublishResult, publish } from "./publish";
-import { RECONNECT_DEFAULTS, type ReconnectOptions, backoffMs, isConnectionLoss } from "./reconnect";
+import { type PublishResult, publish, type RequestOptions } from "./publish";
+import { isConnectionLoss } from "./reconnect";
 import { type Action, type EventsEvent, EventsConnection } from "./realtime";
 
 export interface EventsConfig {
@@ -26,7 +29,8 @@ export function eventsConfigFromOutputs(outputs: EventsOutputs): EventsConfig {
 
 const REFRESH_AUTH_TIMEOUT_MS = 30_000;
 
-export interface EventsClientOptions {
+export interface EventsClientOptions extends RequestOptions {
+  auth?: SessionProvider;
   reconnect?: ReconnectOptions | false;
 }
 
@@ -72,18 +76,10 @@ interface Live {
   timer: ReturnType<typeof setTimeout> | undefined;
 }
 
-function reconnectPolicy(reconnect: ReconnectOptions | false | undefined): Required<ReconnectOptions> | null {
-  if (reconnect === false) return null;
-  return {
-    attempts: reconnect?.attempts ?? RECONNECT_DEFAULTS.attempts,
-    baseDelayMs: reconnect?.baseDelayMs ?? RECONNECT_DEFAULTS.baseDelayMs,
-    maxDelayMs: reconnect?.maxDelayMs ?? RECONNECT_DEFAULTS.maxDelayMs,
-  };
-}
-
 export class EventsClient {
   readonly config: EventsConfig;
   readonly endpoint: EventsEndpoint;
+  private readonly options: EventsClientOptions;
   private readonly reconnect: Required<ReconnectOptions> | null;
   private readonly subscriptions = new Set<Channel>();
   private readonly retrying = new Set<Channel>();
@@ -92,6 +88,7 @@ export class EventsClient {
   constructor(config: EventsConfig, options: EventsClientOptions = {}) {
     this.config = config;
     this.endpoint = eventsEndpoint(config.url);
+    this.options = options;
     this.reconnect = reconnectPolicy(options.reconnect);
   }
 
@@ -100,9 +97,34 @@ export class EventsClient {
     return this.config.apiKey ? { mode: "API_KEY", apiKey: this.config.apiKey } : null;
   }
 
+  async authorization(mode: AuthMode = this.config.defaultAuthMode): Promise<Authorization> {
+    const missing = (what: string) => new AmplifyError(EVENTS_CODES.missingCredentials, `${mode} needs ${what}`);
+    if (mode === "API_KEY") {
+      const key = this.apiKey();
+      if (key === null) throw missing("an api_key in amplify_outputs");
+      return key;
+    }
+    if (mode !== "AMAZON_COGNITO_USER_POOLS" && mode !== "AWS_IAM") {
+      throw new AmplifyError(EVENTS_CODES.invalidAuthMode, `pass the ${mode} token yourself`);
+    }
+    if (this.options.auth === undefined) throw missing("an auth provider; pass the auth option");
+    const session = await this.options.auth.providerSession(false);
+    if (mode === "AWS_IAM") {
+      if (session.credentials === null) throw session.credentialsError ?? missing("AWS credentials");
+      return { mode, credentials: session.credentials, region: this.config.region };
+    }
+    if (session.accessToken === null) throw missing("a signed-in user");
+    return { mode, token: session.accessToken };
+  }
+
   // Publishes 1 to 5 events over HTTP POST `/event`.
   publish(channel: string, events: unknown[], auth: Authorization): Promise<PublishResult> {
-    return publish(this.endpoint, channel, events, auth);
+    return publish(this.endpoint, channel, events, auth, this.options);
+  }
+
+  async publishWithAuth(channel: string, events: unknown[], mode?: AuthMode): Promise<PublishResult> {
+    const timeout = this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    return this.publish(channel, events, await withTimeout(this.authorization(mode), timeout));
   }
 
   subscribe(channel: string, auth: Authorization, handlers: ChannelHandlers, options: SubscribeOptions = {}): EventsSubscription {
@@ -111,7 +133,7 @@ export class EventsClient {
       name: channel,
       auth,
       handlers,
-      options,
+      options: { refreshAuth: options.refreshAuth?.bind(options) ?? this.refresher(auth.mode) },
       live: null,
       established: false,
       readyAt: null,
@@ -141,6 +163,12 @@ export class EventsClient {
   close(): void {
     for (const channel of [...this.subscriptions]) this.release(channel);
     if (this.live) this.run(this.live, this.live.conn.close());
+  }
+
+  private refresher(mode: AuthMode): (() => Promise<Authorization>) | undefined {
+    if (this.options.auth === undefined) return undefined;
+    if (mode !== "AMAZON_COGNITO_USER_POOLS" && mode !== "AWS_IAM") return undefined;
+    return () => this.authorization(mode);
   }
 
   private start(channel: Channel): void {

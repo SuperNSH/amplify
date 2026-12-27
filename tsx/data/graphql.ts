@@ -1,4 +1,5 @@
 import { AmplifyError, CORE_CODES } from "../core/error";
+import { DEFAULT_RETRY, type HttpSend, REQUEST_TIMEOUT_MS, type RetryPolicy, sendBounded } from "../core/retry";
 import { type HttpRequest, nowUnixMs, send } from "../core/transport";
 import { type Authorization, httpHeaders } from "./auth";
 import { DATA_CODES } from "./error";
@@ -91,11 +92,26 @@ export function parseResponse(status: number, text: string): GraphQLResponse {
   return { data, errors };
 }
 
+export interface RequestOptions {
+  send?: HttpSend;
+  requestTimeoutMs?: number;
+  retry?: RetryPolicy;
+}
+
 export async function graphql(
   url: string,
   auth: Authorization,
   request: GraphQLRequest,
+  options: RequestOptions = {},
 ): Promise<GraphQLResponse> {
-  const response = await send(buildRequest(url, auth, request, nowUnixMs()));
+  // A mutation that reached the server must not run twice.
+  const kind = request.query.split(/[^A-Za-z]+/).includes("mutation") ? "throttled" : "idempotent";
+  const response = await sendBounded(
+    options.send ?? send,
+    () => buildRequest(url, auth, request, nowUnixMs()),
+    options.retry ?? DEFAULT_RETRY,
+    kind,
+    options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
+  );
   return parseResponse(response.status, response.text);
 }

@@ -8,8 +8,19 @@ export {
 } from "./error";
 export { fromConfig, fromValue, storageBucket } from "./config";
 export { awsDomain } from "./partition";
-export { correctClock, DEFAULT_RETRY, isRetryable, NO_RETRY, retryDelayMs, sendWithRetry } from "./retry";
-export type { Retry, RetryPolicy } from "./retry";
+export {
+  correctClock,
+  DEFAULT_RETRY,
+  isRetryable,
+  NO_RETRY,
+  REQUEST_TIMEOUT_MS,
+  retryDelayMs,
+  sendBounded,
+  sendWithRetry,
+} from "./retry";
+export type { HttpSend, Retry, RetryPolicy } from "./retry";
+export { backoffMs, RECONNECT_DEFAULTS } from "./reconnect";
+export type { ReconnectOptions } from "./reconnect";
 export type { ProviderSession, SessionProvider } from "./session";
 export type {
   AmplifyOutputs,
