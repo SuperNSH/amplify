@@ -239,7 +239,7 @@ impl std::fmt::Debug for StoredSession {
 
 impl StoredSession {
     pub(crate) fn encode(&self) -> String {
-        json!({
+        let mut record = json!({
             "v": 1,
             "username": self.username,
             "userId": self.user_id,
