@@ -4,8 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nsh_amplify_core::error::{ACCESS_DENIED, AmplifyError, UNAVAILABLE};
+#[cfg(not(target_arch = "wasm32"))]
+use nsh_amplify_core::error::ACCESS_DENIED;
+use nsh_amplify_core::error::{AmplifyError, UNAVAILABLE};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::wire::FILE_ERROR;
 
 pub(crate) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
