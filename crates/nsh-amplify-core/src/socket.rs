@@ -51,35 +51,6 @@ fn unowned(spawn: impl Fn(LocalFuture<'static, ()>) + 'static) -> Spawner {
     Rc::new(move |task| Owner::detached().run(|| spawn(task)))
 }
 
-#[cfg(test)]
-mod spawner_tests {
-    use std::{cell::Cell, rc::Rc};
-
-    use nsh_core::element::{Runtime, create_root};
-    use nsh_core::prelude::cleanup;
-
-    use super::unowned;
-
-    #[test]
-    fn a_task_outlives_every_screen_that_needed_it() {
-        let runtime = Runtime::default();
-        let _entered = runtime.enter();
-        let ended = Rc::new(Cell::new(0));
-        let count = Rc::clone(&ended);
-        let spawner = unowned(move |_task| {
-            let count = Rc::clone(&count);
-            cleanup(move || count.set(count.get() + 1));
-        });
-        let (first_screen, ()) = create_root(|| ());
-        let (second_screen, ()) = create_root(|| ());
-        first_screen.run(|| spawner(Box::pin(async {})));
-        second_screen.run(|| spawner(Box::pin(async {})));
-        first_screen.dispose();
-        second_screen.dispose();
-        assert_eq!(ended.get(), 0);
-    }
-}
-
 pub enum Step<E> {
     Send(String),
     Close { code: u16, reason: String },
@@ -367,88 +338,6 @@ mod native {
 #[cfg(all(feature = "native-socket", not(target_arch = "wasm32")))]
 pub use native::NativeSocket;
 
-#[cfg(all(test, feature = "native-socket", not(target_arch = "wasm32")))]
-mod native_tests {
-    use std::{future::poll_fn, sync::Arc};
-
-    use futures_util::{SinkExt, StreamExt};
-    use rustls::{
-        crypto::{
-            CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms,
-        },
-        pki_types::PrivateKeyDer,
-        sign::SigningKey,
-    };
-
-    use super::{NativeSocket, Socket};
-    use crate::error::INVALID_ARGUMENT;
-
-    #[derive(Debug)]
-    struct Unused;
-
-    impl SecureRandom for Unused {
-        fn fill(&self, _: &mut [u8]) -> Result<(), GetRandomFailed> {
-            Err(GetRandomFailed)
-        }
-    }
-
-    impl KeyProvider for Unused {
-        fn load_private_key(
-            &self,
-            _: PrivateKeyDer<'static>,
-        ) -> Result<Arc<dyn SigningKey>, rustls::Error> {
-            Err(rustls::Error::General(String::new()))
-        }
-    }
-
-    fn without_tls() -> NativeSocket {
-        NativeSocket::with_provider(Arc::new(CryptoProvider {
-            cipher_suites: Vec::new(),
-            kx_groups: Vec::new(),
-            signature_verification_algorithms: WebPkiSupportedAlgorithms {
-                all: &[],
-                mapping: &[],
-            },
-            secure_random: &Unused,
-            key_provider: &Unused,
-        }))
-    }
-
-    #[tokio::test]
-    async fn the_native_socket_sends_and_receives_over_a_real_server() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let server = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let message = socket.next().await.unwrap().unwrap();
-            socket.send(message).await.unwrap();
-            let _ = socket.close(None).await;
-        };
-        let client = async {
-            let mut socket = without_tls().connect(url, Vec::new()).await.unwrap();
-            socket.send("hello".to_owned()).await.unwrap();
-            let echo = poll_fn(|cx| socket.poll_next(cx)).await;
-            assert_eq!(echo, Ok("hello".to_owned()));
-            assert!(poll_fn(|cx| socket.poll_next(cx)).await.is_err());
-        };
-        tokio::join!(server, client);
-    }
-
-    #[test]
-    fn a_new_socket_names_the_missing_crypto_provider() {
-        let Err(error) = NativeSocket::new() else {
-            panic!("no test installs a crypto provider");
-        };
-        assert_eq!(error.code, INVALID_ARGUMENT);
-        assert!(
-            error.message.contains("CryptoProvider"),
-            "{}",
-            error.message
-        );
-    }
-}
-
 #[derive(Default)]
 struct Inbox {
     opened: bool,
@@ -552,5 +441,116 @@ impl SocketConnection for TransportConnection {
     fn close(&mut self, code: u16, reason: String) -> LocalFuture<'_, ()> {
         let _ = self.task.close(code, &reason);
         Box::pin(async {})
+    }
+}
+
+#[cfg(test)]
+mod spawner_tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use nsh_core::element::{Runtime, create_root};
+    use nsh_core::prelude::cleanup;
+
+    use super::unowned;
+
+    #[test]
+    fn a_task_outlives_every_screen_that_needed_it() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let ended = Rc::new(Cell::new(0));
+        let count = Rc::clone(&ended);
+        let spawner = unowned(move |_task| {
+            let count = Rc::clone(&count);
+            cleanup(move || count.set(count.get() + 1));
+        });
+        let (first_screen, ()) = create_root(|| ());
+        let (second_screen, ()) = create_root(|| ());
+        first_screen.run(|| spawner(Box::pin(async {})));
+        second_screen.run(|| spawner(Box::pin(async {})));
+        first_screen.dispose();
+        second_screen.dispose();
+        assert_eq!(ended.get(), 0);
+    }
+}
+
+#[cfg(all(test, feature = "native-socket", not(target_arch = "wasm32")))]
+mod native_tests {
+    use std::{future::poll_fn, sync::Arc};
+
+    use futures_util::{SinkExt, StreamExt};
+    use rustls::{
+        crypto::{
+            CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, WebPkiSupportedAlgorithms,
+        },
+        pki_types::PrivateKeyDer,
+        sign::SigningKey,
+    };
+
+    use super::{NativeSocket, Socket};
+    use crate::error::INVALID_ARGUMENT;
+
+    #[derive(Debug)]
+    struct Unused;
+
+    impl SecureRandom for Unused {
+        fn fill(&self, _: &mut [u8]) -> Result<(), GetRandomFailed> {
+            Err(GetRandomFailed)
+        }
+    }
+
+    impl KeyProvider for Unused {
+        fn load_private_key(
+            &self,
+            _: PrivateKeyDer<'static>,
+        ) -> Result<Arc<dyn SigningKey>, rustls::Error> {
+            Err(rustls::Error::General(String::new()))
+        }
+    }
+
+    fn without_tls() -> NativeSocket {
+        NativeSocket::with_provider(Arc::new(CryptoProvider {
+            cipher_suites: Vec::new(),
+            kx_groups: Vec::new(),
+            signature_verification_algorithms: WebPkiSupportedAlgorithms {
+                all: &[],
+                mapping: &[],
+            },
+            secure_random: &Unused,
+            key_provider: &Unused,
+        }))
+    }
+
+    #[tokio::test]
+    async fn the_native_socket_sends_and_receives_over_a_real_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let message = socket.next().await.unwrap().unwrap();
+            socket.send(message).await.unwrap();
+            let _ = socket.close(None).await;
+        };
+        let client = async {
+            let mut socket = without_tls().connect(url, Vec::new()).await.unwrap();
+            socket.send("hello".to_owned()).await.unwrap();
+            let echo = poll_fn(|cx| socket.poll_next(cx)).await;
+            assert_eq!(echo, Ok("hello".to_owned()));
+            assert!(poll_fn(|cx| socket.poll_next(cx)).await.is_err());
+        };
+        tokio::join!(server, client);
+    }
+
+    #[test]
+    fn a_new_socket_names_the_missing_crypto_provider() {
+        let Err(error) = NativeSocket::new() else {
+            panic!("no test installs a crypto provider");
+        };
+        assert_eq!(error.code, INVALID_ARGUMENT);
+        assert!(
+            error.message.contains("CryptoProvider"),
+            "{}",
+            error.message
+        );
     }
 }
