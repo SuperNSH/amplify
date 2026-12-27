@@ -21,7 +21,7 @@ pub use crate::{
     error::{AmplifyError, is_stable_code},
     host::{AmplifyHost, HostCallFuture, HostChannel, NativeHost, PureHost},
     partition::aws_domain,
-    redact::{redact_text, redact_url},
+    redact::{redact_secrets, redact_text, redact_url},
     retry::{Retry, RetryPolicy, clock_offset_ms, send_with_retry, set_clock_offset_ms},
     session::{LocalFuture, ProviderSession, SessionProvider},
     sigv4::{AwsCredentials, SigV4Request, SignedHeaders, sign_request},

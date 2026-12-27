@@ -78,6 +78,10 @@ def snippets(text):
     text = re.sub(rf'(?m)^((?:{names}) = \{{ version = )"[0-9][^"]*"', rf'\g<1>"{minor}"', text)
     return re.sub(rf'("(?:{names})": )"\^[0-9][^"]*"', rf'\g<1>"^{new}"', text)
 edit("README.md", snippets)
+def package(text):
+    return re.sub(r'(?m)^(  "version": )"[^"]*"', rf'\g<1>"{new}"', text)
+edit("nsh.json", package)
+edit("tsx/nsh.json", package)
 PY
   local crate v
   for crate in "${CRATES[@]}"; do

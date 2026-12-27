@@ -1,6 +1,26 @@
 //! Scrubs secrets out of text that may reach a log: presigned URLs carry live
 //! credentials in their query, and engine errors quote the URL they refused.
 
+use serde_json::Value as JsonValue;
+
+/// Lower-cased field names whose values are secrets or message bodies.
+const SECRET_KEYS: [&str; 14] = [
+    "accesstoken",
+    "apikey",
+    "authorization",
+    "body",
+    "custom",
+    "idtoken",
+    "password",
+    "refreshtoken",
+    "secretaccesskey",
+    "secretblock",
+    "securitytoken",
+    "sessiontoken",
+    "signature",
+    "x-amz-security-token",
+];
+
 /// Query names whose values are credentials, matched without regard to case.
 const SECRET_PARAMS: [&str; 5] = [
     "x-amz-security-token=",
@@ -50,6 +70,34 @@ pub fn redact_text(text: &str) -> String {
     }
     out.push_str(rest);
     redact_params(&out)
+}
+
+/// A copy of `value` that is safe to log: secret fields and URL queries are replaced.
+pub fn redact_secrets(value: &JsonValue) -> JsonValue {
+    let secret = |name: &str| SECRET_KEYS.contains(&name.to_ascii_lowercase().as_str());
+    match value {
+        JsonValue::String(text) => JsonValue::String(redact_text(text)),
+        JsonValue::Array(items) => match items.as_slice() {
+            [JsonValue::String(name), JsonValue::String(_)] if secret(name) => {
+                JsonValue::Array(vec![name.clone().into(), REDACTED.into()])
+            }
+            _ => JsonValue::Array(items.iter().map(redact_secrets).collect()),
+        },
+        JsonValue::Object(fields) => JsonValue::Object(
+            fields
+                .iter()
+                .map(|(name, item)| {
+                    let item = if secret(name) && !item.is_null() {
+                        REDACTED.into()
+                    } else {
+                        redact_secrets(item)
+                    };
+                    (name.clone(), item)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn ends_url(c: char) -> bool {
@@ -120,6 +168,27 @@ mod tests {
         ));
         assert!(text.ends_with("to capabilities.network"));
         assert_eq!(redact_text(&text), text);
+    }
+
+    #[test]
+    fn secret_fields_header_pairs_and_urls_are_replaced_in_a_value() {
+        let value = serde_json::json!({
+            "username": "alice",
+            "Password": "hunter2",
+            "nested": [{ "refreshToken": "live-refresh", "expiresAtMs": 1, "idToken": null }],
+            "headers": [["X-Amz-Security-Token", "live-session-token"], ["Host", "h.test"]],
+            "url": "https://h.test/a?X-Amz-Signature=deadbeef",
+        });
+        assert_eq!(
+            redact_secrets(&value),
+            serde_json::json!({
+                "username": "alice",
+                "Password": "[redacted]",
+                "nested": [{ "refreshToken": "[redacted]", "expiresAtMs": 1, "idToken": null }],
+                "headers": [["X-Amz-Security-Token", "[redacted]"], ["Host", "h.test"]],
+                "url": "https://h.test/a?[redacted]",
+            })
+        );
     }
 
     #[test]
