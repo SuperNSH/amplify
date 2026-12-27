@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use nsh_core::prelude::Owner;
 use nsh_core::websocket::{
     WebSocketData, WebSocketEvent, WebSocketRequest, WebSocketTask, WebSocketTransport,
 };
@@ -39,9 +40,44 @@ pub trait SocketConnection {
 pub type Spawner = Rc<dyn Fn(LocalFuture<'static, ()>)>;
 
 pub fn nsh_spawner() -> Spawner {
-    Rc::new(|task| {
+    unowned(|task| {
         nsh_core::prelude::spawn(task);
     })
+}
+
+/// NSH ends a task with the owner it was spawned under, but the socket is shared by every
+/// subscriber and ends by itself when it closes or goes idle.
+fn unowned(spawn: impl Fn(LocalFuture<'static, ()>) + 'static) -> Spawner {
+    Rc::new(move |task| Owner::detached().run(|| spawn(task)))
+}
+
+#[cfg(test)]
+mod spawner_tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use nsh_core::element::{Runtime, create_root};
+    use nsh_core::prelude::cleanup;
+
+    use super::unowned;
+
+    #[test]
+    fn a_task_outlives_every_screen_that_needed_it() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let ended = Rc::new(Cell::new(0));
+        let count = Rc::clone(&ended);
+        let spawner = unowned(move |_task| {
+            let count = Rc::clone(&count);
+            cleanup(move || count.set(count.get() + 1));
+        });
+        let (first_screen, ()) = create_root(|| ());
+        let (second_screen, ()) = create_root(|| ());
+        first_screen.run(|| spawner(Box::pin(async {})));
+        second_screen.run(|| spawner(Box::pin(async {})));
+        first_screen.dispose();
+        second_screen.dispose();
+        assert_eq!(ended.get(), 0);
+    }
 }
 
 pub enum Step<E> {
