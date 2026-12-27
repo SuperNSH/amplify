@@ -221,7 +221,7 @@ mod native {
     };
 
     pub struct NativeSocket {
-        provider: Option<Arc<CryptoProvider>>,
+        pub(super) provider: Option<Arc<CryptoProvider>>,
     }
 
     impl Default for NativeSocket {
