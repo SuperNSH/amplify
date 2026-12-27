@@ -1,0 +1,118 @@
+{
+  "$schema": "https://supernsh.dev/schemas/site-docs.v1.json",
+  "slug": "amplify",
+  "name": "nsh-amplify",
+  "shortName": "Amplify",
+  "tagline": "AWS Amplify Gen 2 Auth, Data, Events and Storage clients for Native Shell Rust and TSX apps.",
+  "surface": "Rust + TSX",
+  "install": {
+    "tsx": "git clone https://github.com/SuperNSH/amplify ../nsh-amplify && nsh add --path ../nsh-amplify/tsx",
+    "rust": "cargo add nsh-amplify-core nsh-amplify-auth nsh-amplify-data nsh-amplify-events nsh-amplify-storage"
+  },
+  "targets": [
+    "macOS",
+    "iOS",
+    "Android",
+    "Windows",
+    "Linux",
+    "Web"
+  ],
+  "features": [
+    {
+      "title": "Reads amplify_outputs.json",
+      "body": "Core parses the Gen 2 outputs file and hands each client its section."
+    },
+    {
+      "title": "Cognito sessions",
+      "body": "SRP password sign-in, token refresh and Identity Pool credentials, including guests."
+    },
+    {
+      "title": "Real-time clients",
+      "body": "GraphQL subscriptions and AppSync Events over WebSocket. TSX Events subscriptions reconnect."
+    },
+    {
+      "title": "Gen 2 storage rules",
+      "body": "Storage checks the bucket's path rules before it signs an S3 request."
+    },
+    {
+      "title": "No AWS SDK",
+      "body": "SigV4 and SRP are implemented in the libraries, over NSH's fetch and WebSocket."
+    }
+  ],
+  "examples": [
+    {
+      "label": "TSX",
+      "file": "snippets/hero.tsx",
+      "displayFile": "src/auth.ts",
+      "lang": "typescript"
+    },
+    {
+      "label": "Rust",
+      "file": "snippets/hero.rs",
+      "displayFile": "src/auth.rs",
+      "lang": "rust"
+    }
+  ],
+  "groups": [
+    {
+      "label": "Getting Started",
+      "tab": "get-started",
+      "items": [
+        {
+          "slug": "overview",
+          "file": "overview.md",
+          "title": "Overview & Installation",
+          "lang": "both"
+        }
+      ]
+    },
+    {
+      "label": "Guides",
+      "tab": "guides",
+      "items": [
+        {
+          "slug": "guides/auth",
+          "file": "guides/auth.md",
+          "title": "Sign In & Sessions",
+          "lang": "both"
+        },
+        {
+          "slug": "guides/data-and-events",
+          "file": "guides/data-and-events.md",
+          "title": "GraphQL & Real-Time Events",
+          "lang": "both"
+        },
+        {
+          "slug": "guides/storage",
+          "file": "guides/storage.md",
+          "title": "S3 Storage",
+          "lang": "both"
+        }
+      ]
+    },
+    {
+      "label": "Examples",
+      "tab": "examples",
+      "items": [
+        {
+          "slug": "examples/basic",
+          "file": "examples/basic.md",
+          "title": "Basic Sign-In Screen",
+          "lang": "tsx"
+        }
+      ]
+    },
+    {
+      "label": "API Reference",
+      "tab": "api",
+      "items": [
+        {
+          "slug": "api/rust-and-tsx",
+          "file": "api/rust-and-tsx.md",
+          "title": "Rust & TSX API",
+          "lang": "both"
+        }
+      ]
+    }
+  ]
+}
