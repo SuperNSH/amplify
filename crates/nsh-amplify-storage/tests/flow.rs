@@ -1052,7 +1052,7 @@ async fn a_cancelled_download_discards_the_partial_file_and_a_paused_one_keeps_i
 async fn a_resumed_upload_sends_only_the_missing_parts() {
     let (storage, stub) = storage();
     let parts = format!(
-        "<ListPartsResult><Bucket>b</Bucket><Key>k</Key><UploadId>up-1</UploadId><MaxParts>1000</MaxParts><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><LastModified>2023-01-01T00:00:00.000Z</LastModified><ETag>\"p1\"</ETag><Size>{MIN_PART_SIZE}</Size></Part></ListPartsResult>"
+        "<ListPartsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>b</Bucket><Key>k</Key><UploadId>up-1</UploadId><MaxParts>1000</MaxParts><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><LastModified>2023-01-01T00:00:00.000Z</LastModified><ETag>\"p1\"</ETag><Size>{MIN_PART_SIZE}</Size></Part></ListPartsResult>"
     );
     queue(
         &stub,

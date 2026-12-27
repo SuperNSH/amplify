@@ -176,6 +176,20 @@ struct Harness {
     events: Arc<Mutex<Vec<HubEvent>>>,
 }
 
+#[derive(Default)]
+struct Opened(std::cell::RefCell<Vec<String>>);
+
+impl crate::auth::Browser for Opened {
+    fn open(&self, url: String) -> LocalFuture<'static, bool> {
+        self.0.borrow_mut().push(url);
+        Box::pin(async { true })
+    }
+
+    fn next_redirect(&self, _scheme: String) -> LocalFuture<'static, String> {
+        Box::pin(std::future::pending())
+    }
+}
+
 fn outputs(identity_pool: bool, guests: bool) -> JsonValue {
     let mut auth = json!({
         "aws_region": "us-east-1",
@@ -1320,7 +1334,9 @@ fn id_token(nonce: &str) -> String {
 #[tokio::test]
 async fn hosted_ui_sign_in_checks_state_and_nonce_and_uses_pkce() {
     enter_runtime!();
-    let h = harness_with(oauth_outputs(), Arc::new(Device::default()));
+    let mut h = harness_with(oauth_outputs(), Arc::new(Device::default()));
+    let browser = Rc::new(Opened::default());
+    h.auth = h.auth.with_browser(browser.clone());
     let options = SignInWithRedirectOptions {
         provider: Some("GOOGLE".to_owned()),
         ..SignInWithRedirectOptions::default()
@@ -1368,6 +1384,8 @@ async fn hosted_ui_sign_in_checks_state_and_nonce_and_uses_pkce() {
         .sign_out_with(SignOutOptions::default())
         .await
         .unwrap();
+    let opened = browser.0.borrow().clone();
+    assert!(opened.len() == 1 && opened[0].contains("/logout?client_id="));
     assert_eq!(
         h.auth.handle_redirect(&link).await.unwrap_err().code,
         NO_PENDING_SIGN_IN
