@@ -26,6 +26,7 @@ fn unavailable() -> AmplifyError {
     AmplifyError::new(UNAVAILABLE, "the web has no file paths; use the byte APIs")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn io_error(error: &io::Error) -> AmplifyError {
     let code = if error.kind() == io::ErrorKind::PermissionDenied {
         ACCESS_DENIED
