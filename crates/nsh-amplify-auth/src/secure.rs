@@ -64,11 +64,12 @@ mod platform {
     use crate::store::AsyncKeyValueStore;
 
     const TIMEOUT_MS: u64 = 60_000;
+    const PROBE_KEY: &str = "nsh.amplify.auth.keychain-probe";
 
     pub struct SecureStore {
         primary: SecureStorage,
         fallback: Option<SecureStorage>,
-        use_fallback: Cell<bool>,
+        chosen: Cell<Option<SecureStorage>>,
     }
 
     fn options(data_protection: bool) -> SecureStorageOptions {
@@ -95,8 +96,29 @@ mod platform {
             Self {
                 primary,
                 fallback,
-                use_fallback: Cell::new(false),
+                chosen: Cell::new(None),
             }
+        }
+
+        // why: without the entitlement macOS can answer a read or a delete with "not found", so only a write tells.
+        async fn storage(&self) -> Result<SecureStorage, SecureStorageError> {
+            let Some(fallback) = self.fallback else {
+                return Ok(self.primary);
+            };
+            if let Some(chosen) = self.chosen.get() {
+                return Ok(chosen);
+            }
+            let options = WriteOptions::default();
+            let chosen = match self.primary.write(PROBE_KEY, Some("probe"), &options).await {
+                Ok(()) => {
+                    self.primary.write(PROBE_KEY, None, &options).await?;
+                    self.primary
+                }
+                Err(error) if error.kind() == ErrorKind::MissingEntitlement => fallback,
+                Err(error) => return Err(error),
+            };
+            self.chosen.set(Some(chosen));
+            Ok(chosen)
         }
 
         async fn run<T>(
@@ -104,19 +126,8 @@ mod platform {
             call: impl AsyncFn(SecureStorage) -> Result<T, SecureStorageError>,
         ) -> Result<T, AmplifyError> {
             let work = async {
-                if let Some(fallback) = self.fallback {
-                    if self.use_fallback.get() {
-                        return call(fallback).await.map_err(failed);
-                    }
-                    match call(self.primary).await {
-                        Err(error) if error.kind() == ErrorKind::MissingEntitlement => {
-                            self.use_fallback.set(true);
-                            return call(fallback).await.map_err(failed);
-                        }
-                        other => return other.map_err(failed),
-                    }
-                }
-                call(self.primary).await.map_err(failed)
+                let storage = self.storage().await.map_err(failed)?;
+                call(storage).await.map_err(failed)
             };
             with_timeout(work, TIMEOUT_MS).await
         }
@@ -239,6 +250,124 @@ mod platform {
             }
         }
 
+        struct UnentitledMac;
+
+        impl Backend for UnentitledMac {
+            fn store_id(&self, _: &PlatformOptions) -> String {
+                "unentitled-mac".to_owned()
+            }
+
+            fn write<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<(), SecureStorageError>> {
+                unentitled()
+            }
+
+            fn read<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<Option<Zeroizing<String>>, SecureStorageError>>
+            {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn contains_key<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<bool, SecureStorageError>> {
+                Box::pin(async { Ok(false) })
+            }
+
+            fn delete<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<(), SecureStorageError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn read_all<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+            ) -> BackendFuture<'a, Result<BTreeMap<String, Zeroizing<String>>, SecureStorageError>>
+            {
+                Box::pin(async { Ok(BTreeMap::new()) })
+            }
+
+            fn delete_all<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+            ) -> BackendFuture<'a, Result<(), SecureStorageError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct Locked;
+
+        fn locked<'a, T: 'a>() -> BackendFuture<'a, Result<T, SecureStorageError>> {
+            Box::pin(async { Err(SecureStorageError::new(ErrorKind::Locked)) })
+        }
+
+        impl Backend for Locked {
+            fn store_id(&self, _: &PlatformOptions) -> String {
+                "locked".to_owned()
+            }
+
+            fn write<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<(), SecureStorageError>> {
+                locked()
+            }
+
+            fn read<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<Option<Zeroizing<String>>, SecureStorageError>>
+            {
+                locked()
+            }
+
+            fn contains_key<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<bool, SecureStorageError>> {
+                locked()
+            }
+
+            fn delete<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+                _: &'a str,
+            ) -> BackendFuture<'a, Result<(), SecureStorageError>> {
+                locked()
+            }
+
+            fn read_all<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+            ) -> BackendFuture<'a, Result<BTreeMap<String, Zeroizing<String>>, SecureStorageError>>
+            {
+                locked()
+            }
+
+            fn delete_all<'a>(
+                &'a self,
+                _: &'a PlatformOptions,
+            ) -> BackendFuture<'a, Result<(), SecureStorageError>> {
+                locked()
+            }
+        }
+
         fn backed(backend: Arc<dyn Backend>) -> SecureStorage {
             SecureStorage::with_backend(backend, SecureStorageOptions::default())
         }
@@ -273,6 +402,46 @@ mod platform {
             let store = SecureStore::with_storage(backed(Arc::new(Unentitled)), Some(fallback));
             store.set("k", "v".to_owned()).await.unwrap();
             assert_eq!(store.get("k").await.unwrap().as_deref(), Some("v"));
+        }
+
+        #[tokio::test]
+        async fn a_later_launch_reads_and_removes_what_the_fallback_holds() {
+            let primary = backed(Arc::new(UnentitledMac));
+            let login = SecureStorage::memory();
+            let launch = || SecureStore::with_storage(primary, Some(login));
+            launch().set("k", "v".to_owned()).await.unwrap();
+            assert_eq!(launch().get("k").await.unwrap().as_deref(), Some("v"));
+            launch().remove("k").await.unwrap();
+            assert_eq!(
+                login.read("k", &ReadOptions::default()).await.unwrap(),
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn an_entitled_app_keeps_out_of_the_login_keychain() {
+            let primary = SecureStorage::memory();
+            let store = SecureStore::with_storage(primary, Some(backed(Arc::new(Locked))));
+            store.set("k", "v".to_owned()).await.unwrap();
+            assert_eq!(store.get("k").await.unwrap().as_deref(), Some("v"));
+            assert!(
+                !primary
+                    .contains_key(PROBE_KEY, &Default::default())
+                    .await
+                    .unwrap()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_locked_keychain_is_reported_and_asked_again() {
+            let login = SecureStorage::memory();
+            let store = SecureStore::with_storage(backed(Arc::new(Locked)), Some(login));
+            let error = store.get("k").await.unwrap_err();
+            assert_eq!(
+                error.native_code.as_deref(),
+                Some("ERR_SECURE_STORAGE_LOCKED")
+            );
+            assert!(store.chosen.get().is_none());
         }
 
         #[tokio::test]
