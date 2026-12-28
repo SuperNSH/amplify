@@ -16,6 +16,16 @@ pub const RESOURCE_NOT_FOUND: &str = "auth/resource-not-found";
 pub const INTERNAL_ERROR: &str = "auth/internal-error";
 pub const REQUEST_FAILED: &str = "auth/request-failed";
 pub const STORE_FAILED: &str = "auth/store-failed";
+pub const CHALLENGE_REQUIRED: &str = "auth/challenge-required";
+pub const NO_PENDING_SIGN_IN: &str = "auth/no-pending-sign-in";
+pub const CODE_MISMATCH: &str = "auth/code-mismatch";
+pub const CODE_EXPIRED: &str = "auth/code-expired";
+pub const CODE_DELIVERY_FAILED: &str = "auth/code-delivery-failed";
+pub const USERNAME_EXISTS: &str = "auth/username-exists";
+pub const ALIAS_EXISTS: &str = "auth/alias-exists";
+pub const INVALID_PASSWORD: &str = "auth/invalid-password";
+pub const OAUTH_FAILED: &str = "auth/oauth-failed";
+pub const OAUTH_STATE_MISMATCH: &str = "auth/oauth-state-mismatch";
 
 /// A refresh that fails with one of these means the session is gone server-side
 /// (a revoked token, a deleted user, or a deleted pool or app client).
@@ -55,6 +65,21 @@ pub(crate) fn wire_error(status: u16, wire_type: Option<&str>) -> AmplifyError {
             "the pool, client or identity does not exist",
         ),
         Some("InternalErrorException") => (INTERNAL_ERROR, "Cognito failed internally"),
+        Some("CodeMismatchException" | "EnableSoftwareTokenMFAException") => {
+            (CODE_MISMATCH, "the code is wrong")
+        }
+        Some("ExpiredCodeException") => (CODE_EXPIRED, "the code has expired"),
+        Some("CodeDeliveryFailureException") => {
+            (CODE_DELIVERY_FAILED, "Cognito could not send the code")
+        }
+        Some("UsernameExistsException") => (USERNAME_EXISTS, "the username is taken"),
+        Some("AliasExistsException") => {
+            (ALIAS_EXISTS, "the email or phone number is already in use")
+        }
+        Some("InvalidPasswordException") => (
+            INVALID_PASSWORD,
+            "the password does not meet the pool's policy",
+        ),
         _ if status >= 500 => (INTERNAL_ERROR, "Cognito failed internally"),
         _ => (REQUEST_FAILED, "Cognito refused the request"),
     };
@@ -85,6 +110,13 @@ mod tests {
             ("InvalidParameterException", INVALID_PARAMETER),
             ("ResourceNotFoundException", RESOURCE_NOT_FOUND),
             ("InternalErrorException", INTERNAL_ERROR),
+            ("CodeMismatchException", CODE_MISMATCH),
+            ("EnableSoftwareTokenMFAException", CODE_MISMATCH),
+            ("ExpiredCodeException", CODE_EXPIRED),
+            ("CodeDeliveryFailureException", CODE_DELIVERY_FAILED),
+            ("UsernameExistsException", USERNAME_EXISTS),
+            ("AliasExistsException", ALIAS_EXISTS),
+            ("InvalidPasswordException", INVALID_PASSWORD),
             (
                 "com.amazonaws.cognito.identity.idp.model#NotAuthorizedException",
                 NOT_AUTHORIZED,

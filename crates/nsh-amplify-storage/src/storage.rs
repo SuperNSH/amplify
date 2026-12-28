@@ -1,47 +1,36 @@
-use std::{cell::Cell, collections::BTreeMap, future::Future, pin::Pin, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::BTreeMap, future::Future, pin::Pin, rc::Rc, time::Duration};
 
 use nsh_amplify_core::{
     config::{AmplifyOutputs, StorageOutputs},
-    error::{AmplifyError, INVALID_ARGUMENT},
+    error::AmplifyError,
+    retry::{Retry, RetryPolicy, send_with_retry},
+    session::{ProviderSession, SessionProvider},
     transport::with_timeout,
 };
 use nsh_core::{element::HttpResponse, platform::HttpRequest};
 
+pub use crate::control::CancelToken;
+
 use crate::{
     config::{self, BucketConfig, Permission},
+    control::until_stopped,
     paths::{self, Location, StorageSession},
     wire::{
-        self, CANCELED, DEFAULT_URL_EXPIRES, ListItem, MIN_PART_SIZE, NO_CREDENTIALS,
-        ObjectProperties, S3Request, S3Signer, UNKNOWN, redact_url, redact_urls,
+        self, DEFAULT_URL_EXPIRES, ListItem, NO_CREDENTIALS, ObjectProperties, S3Request, S3Signer,
+        UNKNOWN, redact_url, redact_urls,
     },
 };
 
 pub type SessionFuture = Pin<Box<dyn Future<Output = Result<StorageSession, AmplifyError>>>>;
 pub type SendFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, AmplifyError>>>>;
 
-/// Stops an upload at the next request boundary; the upload then resolves `storage/canceled`.
-#[derive(Debug, Clone, Default)]
-pub struct CancelToken(Rc<Cell<bool>>);
-
-impl CancelToken {
-    pub fn new() -> CancelToken {
-        CancelToken::default()
-    }
-
-    pub fn cancel(&self) {
-        self.0.set(true);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.get()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferProgress {
     pub transferred_bytes: u64,
     pub total_bytes: u64,
 }
+
+pub type UploadIdCallback = Rc<dyn Fn(&str)>;
 
 #[derive(Clone, Default)]
 pub struct UploadOptions {
@@ -50,6 +39,8 @@ pub struct UploadOptions {
     pub metadata: BTreeMap<String, String>,
     pub on_progress: Option<Rc<dyn Fn(TransferProgress)>>,
     pub cancel: Option<CancelToken>,
+    pub resume_upload_id: Option<String>,
+    pub on_upload_id: Option<UploadIdCallback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +108,7 @@ pub struct ListOptions {
     pub list_all: bool,
     /// Lists one level: deeper keys come back as `excluded_subpaths`.
     pub exclude_subpaths: bool,
+    pub cancel: Option<CancelToken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -131,22 +123,59 @@ const REQUEST_TIMEOUT_MS: u64 = 30_000;
 /// A download's size is unknown, and S3 may take minutes to assemble a multipart upload.
 const LONG_TIMEOUT_MS: u64 = 600_000;
 
+type SessionSource = Rc<dyn Fn(bool) -> SessionFuture>;
+
 /// Amplify Gen 2 Storage over S3 presigned requests and NSH `fetch`.
 #[derive(Clone)]
 pub struct AmplifyStorage {
     outputs: Rc<StorageOutputs>,
-    session: Option<Rc<dyn Fn() -> SessionFuture>>,
+    session: Option<SessionSource>,
     send: Rc<dyn Fn(HttpRequest) -> SendFuture>,
     clock: Rc<dyn Fn() -> i64>,
-    request_timeout_ms: u64,
+    pub(crate) request_timeout_ms: u64,
+    retry: RetryPolicy,
 }
 
-struct Call {
-    bucket: BucketConfig,
-    session: StorageSession,
-    key: String,
+pub(crate) struct Call {
+    pub(crate) bucket: BucketConfig,
+    session: RefCell<StorageSession>,
+    pub(crate) key: String,
     /// The request is allowed when the session holds any one of these.
     actions: &'static [Permission],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Plan {
+    retry: Retry,
+    timeout_ms: Option<u64>,
+    errors_in_body: bool,
+}
+
+impl Plan {
+    pub(crate) const REPEATABLE: Plan = Plan {
+        retry: Retry::Idempotent,
+        timeout_ms: None,
+        errors_in_body: false,
+    };
+    pub(crate) const CREATE: Plan = Plan {
+        retry: Retry::Throttled,
+        timeout_ms: None,
+        errors_in_body: false,
+    };
+    pub(crate) const LARGE: Plan = Plan::within(LONG_TIMEOUT_MS);
+    pub(crate) const FINISH: Plan = Plan {
+        retry: Retry::Idempotent,
+        timeout_ms: Some(LONG_TIMEOUT_MS),
+        errors_in_body: true,
+    };
+
+    pub(crate) const fn within(timeout_ms: u64) -> Plan {
+        Plan {
+            retry: Retry::Idempotent,
+            timeout_ms: Some(timeout_ms),
+            errors_in_body: false,
+        }
+    }
 }
 
 impl AmplifyStorage {
@@ -157,12 +186,28 @@ impl AmplifyStorage {
             send: Rc::new(|request| Box::pin(nsh_amplify_core::transport::send(request))),
             clock: Rc::new(nsh_amplify_core::transport::now_unix_ms),
             request_timeout_ms: REQUEST_TIMEOUT_MS,
+            retry: RetryPolicy::default(),
         }
     }
 
     /// Supplies fresh Identity Pool credentials and identity for every operation.
     pub fn with_session(mut self, session: impl Fn() -> SessionFuture + 'static) -> AmplifyStorage {
-        self.session = Some(Rc::new(session));
+        self.session = Some(Rc::new(move |_| session()));
+        self
+    }
+
+    pub fn with_auth(mut self, provider: Rc<dyn SessionProvider>) -> AmplifyStorage {
+        self.session = Some(Rc::new(move |force_refresh| -> SessionFuture {
+            let provider = Rc::clone(&provider);
+            Box::pin(
+                async move { storage_session(provider.provider_session(force_refresh).await?) },
+            )
+        }));
+        self
+    }
+
+    pub fn with_retry(mut self, retry: RetryPolicy) -> AmplifyStorage {
+        self.retry = retry;
         self
     }
 
@@ -194,161 +239,24 @@ impl AmplifyStorage {
         &self.outputs
     }
 
-    pub async fn upload_data(
-        &self,
-        path: &str,
-        data: Vec<u8>,
-        options: UploadOptions,
-    ) -> Result<UploadResult, AmplifyError> {
-        check_metadata_names(&options.metadata)?;
-        let mut call = self
-            .prepare(path, options.bucket.as_deref(), &[Permission::Write])
-            .await?;
-        let total = data.len() as u64;
-        let content_type = options
-            .content_type
-            .clone()
-            .unwrap_or_else(|| "application/octet-stream".to_owned());
-        let cancelled = || {
-            options
-                .cancel
-                .as_ref()
-                .is_some_and(CancelToken::is_cancelled)
-        };
-        let progress = |transferred_bytes: u64| {
-            if let Some(on_progress) = &options.on_progress {
-                on_progress(TransferProgress {
-                    transferred_bytes,
-                    total_bytes: total,
-                });
-            }
-        };
-        if cancelled() {
-            return Err(canceled(&call.key));
-        }
-        if data.len() <= MIN_PART_SIZE {
-            let request = self.signer(&mut call).await?.0.put_object(
-                &call.key,
-                data,
-                &content_type,
-                &options.metadata,
-            );
-            let response = wire::ensure_ok(self.fetch(request).await?, &call.key)?;
-            progress(total);
-            return Ok(UploadResult {
-                path: call.key,
-                etag: response.header("etag").map(str::to_owned),
-                size: total,
-            });
-        }
-
-        let request = self.signer(&mut call).await?.0.create_multipart(
-            &call.key,
-            &content_type,
-            &options.metadata,
-        );
-        let response = wire::ensure_ok(self.fetch(request).await?, &call.key)?;
-        let upload_id = wire::parse_upload_id(&response.text())?;
-        let outcome = self
-            .upload_parts(&mut call, &upload_id, &data, &cancelled, &progress)
-            .await;
-        match outcome {
-            Ok(etag) => Ok(UploadResult {
-                path: call.key,
-                etag: Some(etag),
-                size: total,
-            }),
-            Err(error) => {
-                // Best effort: the upload's own error matters more than a failed abort.
-                if let Ok((signer, _)) = self.signer(&mut call).await {
-                    let _ = self
-                        .fetch(signer.abort_multipart(&call.key, &upload_id))
-                        .await;
-                }
-                Err(error)
-            }
-        }
-    }
-
-    async fn upload_parts(
-        &self,
-        call: &mut Call,
-        upload_id: &str,
-        data: &[u8],
-        cancelled: &dyn Fn() -> bool,
-        progress: &dyn Fn(u64),
-    ) -> Result<String, AmplifyError> {
-        let mut etags = Vec::new();
-        for (index, range) in wire::part_ranges(data.len()).into_iter().enumerate() {
-            if cancelled() {
-                return Err(canceled(&call.key));
-            }
-            let part_number = u16::try_from(index + 1).unwrap_or(u16::MAX);
-            let end = range.end;
-            let request = self.signer(call).await?.0.upload_part(
-                &call.key,
-                part_number,
-                upload_id,
-                data[range].to_vec(),
-            );
-            let response = wire::ensure_ok(self.fetch(request).await?, &call.key)?;
-            let etag = response.header("etag").ok_or_else(|| {
-                AmplifyError::new(
-                    UNKNOWN,
-                    format!("part {part_number} came back without an ETag; the bucket CORS must expose ETag"),
-                )
-            })?;
-            etags.push(etag.to_owned());
-            progress(end as u64);
-        }
-        if cancelled() {
-            return Err(canceled(&call.key));
-        }
-        let request = self
-            .signer(call)
-            .await?
-            .0
-            .complete_multipart(&call.key, upload_id, &etags);
-        let response = wire::ensure_ok(
-            self.fetch_within(request, LONG_TIMEOUT_MS).await?,
-            &call.key,
-        )?;
-        wire::parse_complete(&response.text(), &call.key)
-    }
-
-    pub async fn download_data(
-        &self,
-        path: &str,
-        bucket: Option<&str>,
-    ) -> Result<DownloadResult, AmplifyError> {
-        let mut call = self.prepare(path, bucket, &[Permission::Get]).await?;
-        let request = self.signer(&mut call).await?.0.get_object(&call.key);
-        let response = wire::ensure_ok(
-            self.fetch_within(request, LONG_TIMEOUT_MS).await?,
-            &call.key,
-        )?;
-        let properties = ObjectProperties::from_headers(&call.key, &response.head.headers);
-        Ok(DownloadResult {
-            body: response.body,
-            properties,
-        })
-    }
-
     /// Amplify documents `getProperties` under `list`, but S3 itself needs `s3:GetObject` for HEAD.
     pub async fn get_properties(
         &self,
         path: &str,
         bucket: Option<&str>,
     ) -> Result<ObjectProperties, AmplifyError> {
-        let mut call = self
+        let call = self
             .prepare(path, bucket, &[Permission::List, Permission::Get])
             .await?;
-        self.head(&mut call).await
+        self.head(&call).await
     }
 
-    async fn head(&self, call: &mut Call) -> Result<ObjectProperties, AmplifyError> {
-        let request = self.signer(call).await?.0.head_object(&call.key);
-        let response = wire::ensure_ok(self.fetch(request).await?, &call.key)?;
+    pub(crate) async fn head(&self, call: &Call) -> Result<ObjectProperties, AmplifyError> {
+        let response = self
+            .request_ok(call, Plan::REPEATABLE, |signer| {
+                signer.head_object(&call.key)
+            })
+            .await?;
         Ok(ObjectProperties::from_headers(
             &call.key,
             &response.head.headers,
@@ -361,13 +269,14 @@ impl AmplifyStorage {
         path: &str,
         options: GetUrlOptions,
     ) -> Result<UrlResult, AmplifyError> {
-        let mut call = self
+        let call = self
             .prepare(path, options.bucket.as_deref(), &[Permission::Get])
             .await?;
-        let (signer, now) = self.signer(&mut call).await?;
-        let expires_in = wire::url_expiry(options.expires_in, &call.session.credentials, now)?;
+        let (signer, now) = self.signer(&call).await?;
+        let expires_in =
+            wire::url_expiry(options.expires_in, &call.session.borrow().credentials, now)?;
         if options.validate_object_existence {
-            self.head(&mut call).await?;
+            self.head(&call).await?;
         }
         Ok(UrlResult {
             url: signer.presign_get(&call.key, expires_in),
@@ -376,16 +285,22 @@ impl AmplifyStorage {
     }
 
     pub async fn remove(&self, path: &str, bucket: Option<&str>) -> Result<String, AmplifyError> {
-        let mut call = self.prepare(path, bucket, &[Permission::Delete]).await?;
-        let request = self.signer(&mut call).await?.0.delete_object(&call.key);
-        wire::ensure_ok(self.fetch(request).await?, &call.key)?;
+        let call = self.prepare(path, bucket, &[Permission::Delete]).await?;
+        self.request_ok(&call, Plan::REPEATABLE, |signer| {
+            signer.delete_object(&call.key)
+        })
+        .await?;
         Ok(call.key)
     }
 
     pub async fn list(&self, path: &str, options: ListOptions) -> Result<ListOutput, AmplifyError> {
-        let mut call = self
-            .prepare(path, options.bucket.as_deref(), &[Permission::List])
-            .await?;
+        let cancel = options.cancel.as_ref();
+        let call = until_stopped(
+            cancel,
+            path,
+            self.prepare(path, options.bucket.as_deref(), &[Permission::List]),
+        )
+        .await?;
         let delimiter = options.exclude_subpaths.then_some("/");
         let mut output = ListOutput::default();
         let mut token = if options.list_all {
@@ -399,13 +314,14 @@ impl AmplifyStorage {
             options.page_size
         };
         loop {
-            let request = self.signer(&mut call).await?.0.list_objects(
+            let response = until_stopped(
+                cancel,
                 &call.key,
-                delimiter,
-                page_size,
-                token.as_deref(),
-            );
-            let response = wire::ensure_ok(self.fetch(request).await?, &call.key)?;
+                self.request_ok(&call, Plan::REPEATABLE, |signer| {
+                    signer.list_objects(&call.key, delimiter, page_size, token.as_deref())
+                }),
+            )
+            .await?;
             let page = wire::parse_list_page(&response.text())?;
             output.items.extend(page.items);
             output.excluded_subpaths.extend(page.excluded_subpaths);
@@ -424,34 +340,41 @@ impl AmplifyStorage {
         bucket: Option<&str>,
     ) -> Result<Vec<Location>, AmplifyError> {
         let bucket = config::bucket(&self.outputs, bucket)?;
-        let session = self.session().await?;
+        let session = self.session(false).await?;
         Ok(paths::locations(&bucket, &session))
     }
 
-    async fn session(&self) -> Result<StorageSession, AmplifyError> {
+    async fn session(&self, force_refresh: bool) -> Result<StorageSession, AmplifyError> {
         let provider = self.session.as_ref().ok_or_else(|| {
             AmplifyError::new(
                 NO_CREDENTIALS,
-                "storage has no session provider; call with_session",
+                "storage has no session provider; call with_session or with_auth",
             )
         })?;
-        provider().await
+        let timeout_ms = self
+            .request_timeout_ms
+            .saturating_mul(4)
+            .min(i32::MAX as u64);
+        with_timeout(provider(force_refresh), timeout_ms).await
     }
 
-    async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         path: &str,
         bucket: Option<&str>,
         actions: &'static [Permission],
     ) -> Result<Call, AmplifyError> {
         let bucket = config::bucket(&self.outputs, bucket)?;
-        let session = self.session().await?;
+        let mut session = self.session(false).await?;
+        if wire::ensure_fresh(&session.credentials, (self.clock)()).is_err() {
+            session = self.session(true).await?;
+        }
         wire::ensure_fresh(&session.credentials, (self.clock)())?;
         let key = paths::resolve_path(path, session.identity_id.as_deref())?;
         check_any(&bucket, &session, &key, actions)?;
         Ok(Call {
             bucket,
-            session,
+            session: RefCell::new(session),
             key,
             actions,
         })
@@ -459,25 +382,55 @@ impl AmplifyStorage {
 
     /// A signer for the next request at the current instant; each presigned URL lives only
     /// REQUEST_EXPIRES, so one instant per operation would expire mid-upload or mid-list.
-    async fn signer(&self, call: &mut Call) -> Result<(S3Signer, i64), AmplifyError> {
+    async fn signer(&self, call: &Call) -> Result<(S3Signer, i64), AmplifyError> {
         let mut now = (self.clock)();
-        if wire::ensure_fresh(&call.session.credentials, now).is_err() {
-            let session = self.session().await?;
+        let expired = wire::ensure_fresh(&call.session.borrow().credentials, now).is_err();
+        if expired {
+            let session = self.session(true).await?;
             now = (self.clock)();
             wire::ensure_fresh(&session.credentials, now)?;
             check_any(&call.bucket, &session, &call.key, call.actions)?;
-            call.session = session;
+            call.session.replace(session);
         }
-        let signer = S3Signer::new(&call.bucket, &call.session.credentials, now)?;
+        let signer = S3Signer::new(&call.bucket, &call.session.borrow().credentials, now)?;
         Ok((signer, now))
     }
 
-    async fn fetch(&self, request: S3Request) -> Result<HttpResponse, AmplifyError> {
-        let timeout_ms = deadline_ms(self.request_timeout_ms, request.body.len());
-        self.fetch_within(request, timeout_ms).await
+    pub(crate) async fn request(
+        &self,
+        call: &Call,
+        plan: Plan,
+        build: impl Fn(&S3Signer) -> S3Request,
+    ) -> Result<HttpResponse, AmplifyError> {
+        let build = &build;
+        send_with_retry(&self.retry, plan.retry, move || async move {
+            let (signer, _) = self.signer(call).await?;
+            let request = build(&signer);
+            let timeout_ms = plan
+                .timeout_ms
+                .unwrap_or_else(|| deadline_ms(self.request_timeout_ms, request.body.len()));
+            let mut response = self.transmit(request, timeout_ms).await?;
+            if plan.errors_in_body && response.ok() {
+                let body = response.text();
+                if body.contains("<Error>") {
+                    response.head.status = if body.contains("SlowDown") { 503 } else { 500 };
+                }
+            }
+            Ok::<_, AmplifyError>(response)
+        })
+        .await
     }
 
-    async fn fetch_within(
+    pub(crate) async fn request_ok(
+        &self,
+        call: &Call,
+        plan: Plan,
+        build: impl Fn(&S3Signer) -> S3Request,
+    ) -> Result<HttpResponse, AmplifyError> {
+        wire::ensure_ok(self.request(call, plan, build).await?, &call.key)
+    }
+
+    async fn transmit(
         &self,
         request: S3Request,
         timeout_ms: u64,
@@ -490,6 +443,39 @@ impl AmplifyStorage {
                 error
             })
     }
+}
+
+fn storage_session(session: ProviderSession) -> Result<StorageSession, AmplifyError> {
+    match session.credentials {
+        Some(credentials) => Ok(StorageSession {
+            credentials,
+            identity_id: session.identity_id,
+            authenticated: session.id_token.is_some(),
+            groups: session.groups,
+        }),
+        None => Err(session.credentials_error.unwrap_or_else(|| {
+            AmplifyError::new(NO_CREDENTIALS, "the session has no AWS credentials")
+        })),
+    }
+}
+
+pub(crate) fn report(
+    on_progress: Option<&Rc<dyn Fn(TransferProgress)>>,
+    transferred_bytes: u64,
+    total_bytes: u64,
+) {
+    if let Some(on_progress) = on_progress {
+        on_progress(TransferProgress {
+            transferred_bytes,
+            total_bytes,
+        });
+    }
+}
+
+pub(crate) fn object_size(properties: &ObjectProperties) -> Result<u64, AmplifyError> {
+    properties.size.ok_or_else(|| {
+        AmplifyError::new(UNKNOWN, format!("S3 told no size for {}", properties.path))
+    })
 }
 
 fn check_any(
@@ -508,32 +494,12 @@ fn check_any(
     Err(denied.expect("every call names at least one action"))
 }
 
-/// Two keys that differ only by case sign one header twice, which S3 refuses.
-fn check_metadata_names(metadata: &BTreeMap<String, String>) -> Result<(), AmplifyError> {
-    let mut names: Vec<String> = metadata
-        .keys()
-        .map(|name| name.to_ascii_lowercase())
-        .collect();
-    names.sort();
-    if names.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(AmplifyError::new(
-            INVALID_ARGUMENT,
-            "two metadata keys differ only by case",
-        ));
-    }
-    Ok(())
-}
-
 /// A body gets 16 bytes a millisecond on top of the request timeout, so a large part is not cut short.
 /// Capped at i32::MAX, the longest delay a JavaScript timer honours; the TSX package caps the same way.
-fn deadline_ms(request_timeout_ms: u64, body_len: usize) -> u64 {
+pub(crate) fn deadline_ms(request_timeout_ms: u64, body_len: usize) -> u64 {
     request_timeout_ms
         .saturating_add(body_len as u64 / 16)
         .min(i32::MAX as u64)
-}
-
-fn canceled(key: &str) -> AmplifyError {
-    AmplifyError::new(CANCELED, format!("the upload of {key} was canceled"))
 }
 
 #[cfg(test)]

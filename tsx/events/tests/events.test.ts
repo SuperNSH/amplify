@@ -1179,3 +1179,68 @@ describe("reconnecting", () => {
     expect(FakeSocket.instances.length).toBe(2);
   });
 });
+
+describe("EventsClient auth, deadline and retry", () => {
+  beforeEach(installFakeSocket);
+
+  const config = { url: HTTP, region: "us-east-1", apiKey: "da2-key", defaultAuthMode: "AMAZON_COGNITO_USER_POOLS" as const };
+  const reply = (status: number, text: string) => ({ status, ok: status < 300, headers: [], text });
+  const provider = (tokens: string[]) => ({
+    providerSession: async () => ({
+      accessToken: tokens.shift() ?? null,
+      idToken: null,
+      credentials: null,
+      identityId: null,
+      groups: [],
+      credentialsError: null,
+    }),
+  });
+
+  test("publish takes its header from the default mode and retries a throttle", async () => {
+    const seen: string[] = [];
+    const replies = [reply(429, "{}"), reply(200, '{"successful":[],"failed":[]}')];
+    const events = new EventsClient(config, {
+      auth: provider(["jwt-1"]),
+      retry: { maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 },
+      send: async (request) => {
+        seen.push(request.headers.find(([name]) => name === "authorization")?.[1] ?? "");
+        return replies.shift()!;
+      },
+    });
+    expect(await events.publishWithAuth("/default/chat", [1])).toEqual({ successful: [], failed: [] });
+    expect(seen).toEqual(["jwt-1", "jwt-1"]);
+    await expect(events.publishWithAuth("/default/chat", [1])).rejects.toMatchObject({
+      code: EVENTS_CODES.missingCredentials,
+    });
+  });
+
+  test("a publish that is never answered times out", async () => {
+    const events = new EventsClient(config, { requestTimeoutMs: 10, send: () => new Promise(() => {}) });
+    await expect(events.publish("/default/chat", [1], KEY)).rejects.toMatchObject({ code: CORE_CODES.timeout });
+  });
+
+  test("a reconnect asks the auth provider for a fresh token", async () => {
+    const events = new EventsClient(config, {
+      auth: provider(["jwt-2"]),
+      reconnect: { baseDelayMs: 1, maxDelayMs: 10_000 },
+    });
+    const subscription = events.subscribe(
+      "/default/*",
+      { mode: "AMAZON_COGNITO_USER_POOLS", token: "jwt-1" },
+      { next: () => {} },
+    );
+    const first = lastSocket();
+    first.open();
+    first.message({ type: "connection_ack" });
+    first.message({ type: "subscribe_success", id: subscription.id });
+    first.drop(1006);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const second = lastSocket();
+    expect(second).not.toBe(first);
+    second.open();
+    second.message({ type: "connection_ack" });
+    const frame = second.frames()[1] as { authorization: { Authorization: string } };
+    expect(frame.authorization.Authorization).toBe("jwt-2");
+    events.close();
+  });
+});

@@ -4,7 +4,7 @@ export type { AuthMode, Authorization } from "./auth";
 export { PROTOCOL, connectRequest, realtimeEndpoint } from "./endpoint";
 export type { ConnectAuthTransport, RealtimeEndpoint, SocketRequest } from "./endpoint";
 export { buildRequest, graphql, parseResponse, requestBody } from "./graphql";
-export type { GraphQLError, GraphQLRequest, GraphQLResponse } from "./graphql";
+export type { GraphQLError, GraphQLRequest, GraphQLResponse, RequestOptions } from "./graphql";
 export {
   ACK_TIMEOUT_MS,
   DEFAULT_CONNECTION_TIMEOUT_MS,
@@ -17,5 +17,6 @@ export type {
   DataClientOptions,
   DataConfig,
   DataSubscription,
+  SubscribeOptions,
   SubscriptionHandlers,
 } from "./client";

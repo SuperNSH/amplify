@@ -1,12 +1,24 @@
-use nsh_amplify_core::{AmplifyError, EventsOutputs};
+use std::rc::Rc;
+
+use nsh_amplify_core::{
+    AmplifyError, EventsOutputs, HttpRequest, HttpResponse, LocalFuture, Retry, RetryPolicy,
+    SessionProvider, now_unix_ms, send_with_retry, with_timeout,
+};
 use serde_json::Value;
 
 use crate::{
     auth::{AuthMode, Authorization},
     endpoint::{EventsEndpoint, SocketRequest, connect_request},
+    error::{INVALID_AUTH_MODE, MISSING_CREDENTIALS},
+    live::RefreshAuth,
     publish::{self, PublishResult},
     realtime::EventsConnection,
 };
+
+pub const REQUEST_TIMEOUT_MS: u64 = 30_000;
+
+pub type HttpSend =
+    Rc<dyn Fn(HttpRequest) -> LocalFuture<'static, Result<HttpResponse, AmplifyError>>>;
 
 /// `custom.events` in `amplify_outputs.json`.
 #[derive(Clone, PartialEq, Eq)]
@@ -38,16 +50,76 @@ impl EventsConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EventsClient {
     config: EventsConfig,
     endpoint: EventsEndpoint,
+    provider: Option<Rc<dyn SessionProvider>>,
+    send: HttpSend,
+    timeout_ms: u64,
+    retry: RetryPolicy,
+}
+
+impl std::fmt::Debug for EventsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventsClient")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EventsClient {
     pub fn new(config: EventsConfig) -> Result<Self, AmplifyError> {
         let endpoint = EventsEndpoint::from_http_url(&config.url)?;
-        Ok(Self { config, endpoint })
+        Ok(Self {
+            config,
+            endpoint,
+            provider: None,
+            send: Rc::new(|request| Box::pin(nsh_amplify_core::send(request))),
+            timeout_ms: REQUEST_TIMEOUT_MS,
+            retry: RetryPolicy::default(),
+        })
+    }
+
+    pub fn with_auth(mut self, provider: Rc<dyn SessionProvider>) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    pub fn with_transport(mut self, send: HttpSend) -> Self {
+        self.send = send;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    pub async fn authorization(
+        &self,
+        mode: Option<AuthMode>,
+    ) -> Result<Authorization, AmplifyError> {
+        let mode = mode.unwrap_or(self.config.default_auth_mode);
+        derive(mode, &self.config, self.provider.as_deref()).await
+    }
+
+    pub(crate) fn refresher(&self, mode: AuthMode) -> Option<RefreshAuth> {
+        let provider = Rc::clone(self.provider.as_ref()?);
+        if !matches!(mode, AuthMode::UserPool | AuthMode::Iam) {
+            return None;
+        }
+        let config = self.config.clone();
+        Some(Rc::new(move || {
+            let provider = Rc::clone(&provider);
+            let config = config.clone();
+            Box::pin(async move { derive(mode, &config, Some(provider.as_ref())).await })
+        }))
     }
 
     pub fn config(&self) -> &EventsConfig {
@@ -70,7 +142,31 @@ impl EventsClient {
         events: &[Value],
         auth: &Authorization,
     ) -> Result<PublishResult, AmplifyError> {
-        publish::publish(&self.endpoint, channel, events, auth).await
+        let attempts = async {
+            let response = send_with_retry(&self.retry, Retry::Throttled, || async {
+                let request = publish::build_publish_request(
+                    &self.endpoint,
+                    channel,
+                    events,
+                    auth,
+                    now_unix_ms(),
+                )?;
+                (self.send)(request).await
+            })
+            .await?;
+            publish::parse_publish_response(response.status(), &response.body)
+        };
+        with_timeout(attempts, self.timeout_ms).await
+    }
+
+    pub async fn publish_with_auth(
+        &self,
+        channel: &str,
+        events: &[Value],
+        mode: Option<AuthMode>,
+    ) -> Result<PublishResult, AmplifyError> {
+        let auth = with_timeout(self.authorization(mode), self.timeout_ms).await?;
+        self.publish(channel, events, &auth).await
     }
 
     /// The handshake to open and a fresh state machine to drive over it.
@@ -84,6 +180,51 @@ impl EventsClient {
             request,
             EventsConnection::new(self.endpoint.clone(), unix_ms),
         ))
+    }
+}
+
+async fn derive(
+    mode: AuthMode,
+    config: &EventsConfig,
+    provider: Option<&dyn SessionProvider>,
+) -> Result<Authorization, AmplifyError> {
+    let missing = |what: &str| {
+        AmplifyError::new(
+            MISSING_CREDENTIALS,
+            format!("{} needs {what}", mode.as_str()),
+        )
+    };
+    let session = || async {
+        let provider = provider.ok_or_else(|| missing("an auth provider; call with_auth"))?;
+        provider.provider_session(false).await
+    };
+    match mode {
+        AuthMode::ApiKey => config
+            .api_key
+            .clone()
+            .map(Authorization::ApiKey)
+            .ok_or_else(|| missing("an api_key in amplify_outputs")),
+        AuthMode::UserPool => session()
+            .await?
+            .access_token
+            .map(Authorization::UserPool)
+            .ok_or_else(|| missing("a signed-in user")),
+        AuthMode::Iam => {
+            let session = session().await?;
+            match session.credentials {
+                Some(credentials) => Ok(Authorization::Iam {
+                    credentials,
+                    region: config.region.clone(),
+                }),
+                None => Err(session
+                    .credentials_error
+                    .unwrap_or_else(|| missing("AWS credentials"))),
+            }
+        }
+        AuthMode::Lambda | AuthMode::Oidc => Err(AmplifyError::new(
+            INVALID_AUTH_MODE,
+            format!("pass the {} token yourself", mode.as_str()),
+        )),
     }
 }
 

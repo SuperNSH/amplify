@@ -1,15 +1,22 @@
 import "./node-crypto";
+import "../../core/tests/fake-nsh";
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { fromConfig } from "../../core/config";
 import { AmplifyError } from "../../core/error";
-import {
+import type { BucketConfig, Permission, S3Request, S3Response, StorageSession } from "../index";
+
+const {
   AmplifyStorage,
+  CancelToken,
+  CANCELED,
   CREDENTIALS_EXPIRED,
+  FILE_ERROR,
   INVALID_PATH,
   MIN_PART_SIZE,
   NO_IDENTITY_ID,
   NOT_FOUND,
+  PAUSED,
   REQUEST_EXPIRES_SECONDS,
   S3Signer,
   UNAUTHORIZED,
@@ -24,12 +31,8 @@ import {
   resolvePath,
   storageOutputs,
   urlExpiry,
-  type BucketConfig,
-  type Permission,
-  type S3Request,
-  type S3Response,
-  type StorageSession,
-} from "../index";
+} = await import("../index");
+const { NO_RETRY } = await import("../../core/retry");
 
 const FIXTURE = readFileSync(new URL("../../../fixtures/amplify_outputs.json", import.meta.url), "utf8");
 const NOW = 1_700_000_000_000;
@@ -70,6 +73,7 @@ function stubbed(outputs = FIXTURE, clock: () => number = () => NOW) {
   const sent: S3Request[] = [];
   const answers: Answer[] = [];
   const storage = AmplifyStorage.fromOutputs(fromConfig(outputs))
+    .withRetry(NO_RETRY)
     .withClock(clock)
     .withTransport(async (request) => {
       sent.push(request);
@@ -441,6 +445,7 @@ describe("keys are data", () => {
 describe("deadlines, aborts and metadata", () => {
   function hangingStorage(hang: (request: S3Request) => boolean, answers: S3Response[] = []): AmplifyStorage {
     return AmplifyStorage.fromOutputs(fromConfig(FIXTURE))
+      .withRetry(NO_RETRY)
       .withClock(() => NOW)
       .withSession(async () => session())
       .withRequestTimeout(20)
@@ -539,5 +544,177 @@ describe("deadlines, aborts and metadata", () => {
     );
     expect(error.code).toBe("core/invalid-argument");
     expect(sent).toEqual([]);
+  });
+});
+
+function memoryFiles(initial: Record<string, Uint8Array> = {}) {
+  const files = new Map(Object.entries(initial));
+  const etags = new Map<string, string | null>();
+  return {
+    files,
+    size: async (path: string) => {
+      const found = files.get(path);
+      if (found === undefined) throw Object.assign(new Error("missing"), { code: FILE_ERROR });
+      return found.length;
+    },
+    read: async (path: string, start: number, end: number) => files.get(path)!.slice(start, end),
+    resumePoint: async (destination: string, etag: string | null) => {
+      const partial = `${destination}.part`;
+      if (etags.get(destination) !== etag || !files.has(partial)) files.set(partial, new Uint8Array());
+      etags.set(destination, etag);
+      return files.get(partial)!.length;
+    },
+    append: async (destination: string, bytes: Uint8Array) => {
+      const partial = `${destination}.part`;
+      files.set(partial, new Uint8Array([...files.get(partial)!, ...bytes]));
+    },
+    finish: async (destination: string) => {
+      files.set(destination, files.get(`${destination}.part`)!);
+      files.delete(`${destination}.part`);
+    },
+    discard: async (destination: string) => {
+      files.delete(`${destination}.part`);
+    },
+  };
+}
+
+const bytesOf = (text: string) => new TextEncoder().encode(text);
+const textOf = (bytes: Uint8Array | undefined) => new TextDecoder().decode(bytes);
+const headerOf = (request: S3Request, name: string) => request.headers.find(([key]) => key === name)?.[1];
+const HEAD = () => answer(200, [["Content-Length", "10"], ["ETag", '"v1"']]);
+const range = (text: string) => answer(206, [], text);
+
+describe("file transfers", () => {
+  function transfers() {
+    const made = stubbed();
+    const files = memoryFiles({ "/in": bytesOf("hello") });
+    made.storage.withSession(async () => session()).withFileSystem(files);
+    return { ...made, files };
+  }
+
+  test("uploadFile sends the file's bytes", async () => {
+    const { storage, sent, answers } = transfers();
+    answers.push(answer(200, [["etag", '"e"']]));
+    expect((await storage.uploadFile("public/a", "/in")).size).toBe(5);
+    expect(textOf(sent[0].body!)).toBe("hello");
+  });
+
+  test("downloadFile writes the ranges and resumes after a failure", async () => {
+    const { storage, sent, answers, files } = transfers();
+    const options = { chunkSize: 4 };
+    answers.push(HEAD(), range("0123"), new Error("offline"));
+    await rejection(storage.downloadFile("public/a", "/out", options));
+    expect(textOf(files.files.get("/out.part"))).toBe("0123");
+    expect(files.files.has("/out")).toBe(false);
+
+    const progress: number[] = [];
+    answers.push(HEAD(), range("4567"), range("89"));
+    await storage.downloadFile("public/a", "/out", { ...options, onProgress: (p) => progress.push(p.transferredBytes) });
+    expect(textOf(files.files.get("/out"))).toBe("0123456789");
+    expect(progress).toEqual([4, 8, 10]);
+    expect(sent.slice(-2).map((r) => headerOf(r, "Range"))).toEqual(["bytes=4-7", "bytes=8-9"]);
+    expect(headerOf(sent.at(-1)!, "If-Match")).toBe('"v1"');
+  });
+
+  test("a cancelled download discards the partial file, a paused one keeps it", async () => {
+    for (const [stop, code, kept] of [
+      ["cancel", CANCELED, false],
+      ["pause", PAUSED, true],
+    ] as const) {
+      const { storage, answers, files } = transfers();
+      const token = new CancelToken();
+      answers.push(HEAD(), range("0123"));
+      const error = await rejection(
+        storage.downloadFile("public/a", "/out", { chunkSize: 4, cancel: token, onProgress: () => token[stop]() }),
+      );
+      expect(error.code).toBe(code);
+      expect(files.files.has("/out.part")).toBe(kept);
+    }
+  });
+
+  test("cancel stops a request that is never answered", async () => {
+    let signal: AbortSignal | undefined;
+    const storage = AmplifyStorage.fromOutputs(fromConfig(FIXTURE))
+      .withClock(() => NOW)
+      .withSession(async () => session())
+      .withTransport((request) => {
+        signal = request.signal;
+        return new Promise(() => {});
+      });
+    const token = new CancelToken();
+    const pending = rejection(storage.uploadData("public/a", new Uint8Array(1), { cancel: token }));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    token.cancel();
+    expect((await pending).code).toBe(CANCELED);
+    expect(signal?.aborted).toBe(true);
+  });
+
+  test("a resumed upload sends only the missing parts", async () => {
+    const { storage, sent, answers } = transfers();
+    const parts = `<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"p1"</ETag><Size>${MIN_PART_SIZE}</Size></Part></ListPartsResult>`;
+    answers.push(answer(200, [], parts), answer(200, [["etag", '"p2"']]), answer(200, [], COMPLETED));
+    await storage.uploadData("public/big.bin", new Uint8Array(MIN_PART_SIZE * 2), { resumeUploadId: "up-1" });
+    expect(sent.map((r) => r.method)).toEqual(["GET", "PUT", "POST"]);
+    expect(param(sent[1].url, "partNumber")).toBe("2");
+  });
+
+  test("an upload whose id the caller holds is kept after a failure", async () => {
+    const { storage, sent, answers } = transfers();
+    answers.push(answer(200, [], CREATED), answer(403, [], "<Error><Code>AccessDenied</Code></Error>"));
+    let id = "";
+    await rejection(
+      storage.uploadData("public/big.bin", new Uint8Array(MIN_PART_SIZE + 1), { onUploadId: (made) => (id = made) }),
+    );
+    expect(id).toBe("up-1");
+    expect(sent.map((r) => r.method)).toEqual(["POST", "PUT"]);
+    answers.push(answer(204));
+    await storage.abortUpload("public/big.bin", id);
+    expect(sent.at(-1)?.method).toBe("DELETE");
+  });
+
+  test("copy signs the source header", async () => {
+    const { storage, sent, answers } = transfers();
+    answers.push(HEAD(), answer(200, [], "<CopyObjectResult><ETag>&quot;c&quot;</ETag></CopyObjectResult>"));
+    const result = await storage.copy("public/a b", "public/c");
+    expect(result).toEqual({ path: "public/c", etag: '"c"', size: 10 });
+    expect(headerOf(sent[1], "x-amz-copy-source")).toEndWith("/public/a%20b");
+    expect(param(sent[1].url, "X-Amz-SignedHeaders")).toBe("host;x-amz-copy-source");
+  });
+
+  test("a server error is retried", async () => {
+    const { storage, sent, answers } = transfers();
+    storage.withRetry({ maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 });
+    answers.push(answer(500, [], "<Error><Code>InternalError</Code></Error>"), answer(204));
+    await storage.remove("public/a");
+    expect(sent.length).toBe(2);
+  });
+
+  test("China regions use their partition domain", () => {
+    const signer = new S3Signer(
+      { name: "media", bucketName: "b", awsRegion: "cn-north-1", paths: {} },
+      session().credentials,
+      T0,
+    );
+    expect(signer.presignGet("a", 60)).toStartWith("https://b.s3.cn-north-1.amazonaws.com.cn/a?");
+  });
+
+  test("withAuth takes groups from the session and reports a credential failure", async () => {
+    const { storage, answers } = stubbed();
+    const credentials = session(null).credentials;
+    let failing = false;
+    const rules = storage.withAuth({
+      providerSession: async () => ({
+        accessToken: "a",
+        idToken: "i",
+        credentials: failing ? null : credentials,
+        identityId: ME,
+        groups: ["admin"],
+        credentialsError: failing ? new (await import("../../core/error")).AmplifyError("auth/not-authorized", "no") : null,
+      }),
+    });
+    answers.push(answer(200, [["Content-Length", "1"]]));
+    await rules.getProperties("admin/reports/q1.pdf");
+    failing = true;
+    expect((await rejection(storage.remove("public/a"))).code).toBe("auth/not-authorized");
   });
 });

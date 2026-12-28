@@ -5,6 +5,7 @@ export interface HttpRequest {
   url: string;
   headers: [string, string][];
   body?: string | Uint8Array;
+  signal?: AbortSignal;
 }
 
 export interface HttpResponse {
@@ -63,6 +64,7 @@ export async function send(request: HttpRequest): Promise<HttpResponse> {
       method: request.method,
       headers: headerRecord(request.headers),
       body: bodyInit(request.body),
+      signal: request.signal,
     });
     const headers: [string, string][] = [];
     response.headers.forEach((value: string, name: string) => headers.push([name, value]));
@@ -84,6 +86,35 @@ export function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<
   return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
 
+let clockOffset = 0;
+
+export function clockOffsetMs(): number {
+  return clockOffset;
+}
+
+export function setClockOffsetMs(offset: number): void {
+  clockOffset = offset;
+}
+
 export function nowUnixMs(): number {
-  return Date.now();
+  return Date.now() + clockOffset;
+}
+
+export async function sendWithin(
+  transport: (request: HttpRequest) => Promise<HttpResponse>,
+  request: HttpRequest,
+  timeoutMs: number,
+): Promise<HttpResponse> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  request.signal?.addEventListener("abort", cancel);
+  if (request.signal?.aborted) controller.abort();
+  try {
+    return await withTimeout(transport({ ...request, signal: controller.signal }), timeoutMs);
+  } catch (error) {
+    controller.abort();
+    throw error;
+  } finally {
+    request.signal?.removeEventListener("abort", cancel);
+  }
 }

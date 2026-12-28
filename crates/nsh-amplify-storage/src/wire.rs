@@ -3,12 +3,13 @@ use std::{collections::BTreeMap, ops::Range, time::Duration};
 use jiff::Timestamp;
 use nsh_amplify_core::{
     error::{AmplifyError, INVALID_ARGUMENT, PARSE_ERROR},
+    partition::aws_domain,
     sigv4::AwsCredentials,
 };
 use nsh_core::{element::HttpResponse, platform::HttpRequest};
 use rusty_s3::{
     Bucket, Credentials, S3Action, UrlStyle,
-    actions::{CompleteMultipartUploadResponse, CreateMultipartUpload, ListObjectsV2},
+    actions::{CompleteMultipartUploadResponse, CreateMultipartUpload, ListObjectsV2, ListParts},
 };
 
 use crate::config::BucketConfig;
@@ -25,10 +26,15 @@ pub const UNAUTHORIZED: &str = "storage/unauthorized";
 pub const NOT_FOUND: &str = "storage/not-found";
 pub const CANCELED: &str = "storage/canceled";
 pub const UNKNOWN: &str = "storage/unknown";
+pub const PAUSED: &str = "storage/paused";
+pub const FILE_ERROR: &str = "storage/file-error";
 
 /// S3's smallest part except the last; uploads up to this size go in one PUT.
 pub const MIN_PART_SIZE: usize = 5 * 1024 * 1024;
 pub const MAX_PARTS: usize = 10_000;
+pub const DEFAULT_CHUNK_SIZE: u64 = 5 * 1024 * 1024;
+pub const MAX_COPY_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+pub const COPY_PART_SIZE: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_URL_EXPIRES: Duration = Duration::from_secs(900);
 pub const MAX_URL_EXPIRES: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long the presigned URL behind each direct request stays valid.
@@ -105,7 +111,8 @@ impl S3Request {
         for (name, value) in self.headers {
             request = request.header(name, value);
         }
-        if !self.body.is_empty() {
+        // why: a PUT without any body can go out without Content-Length, which S3 refuses
+        if !self.body.is_empty() || self.method == "PUT" {
             request = request.body(self.body);
         }
         request
@@ -126,7 +133,8 @@ impl S3Signer {
         credentials: &AwsCredentials,
         unix_ms: i64,
     ) -> Result<S3Signer, AmplifyError> {
-        let endpoint = format!("https://s3.{}.amazonaws.com", config.aws_region)
+        let region = &config.aws_region;
+        let endpoint = format!("https://s3.{region}.{}", aws_domain(region))
             .parse()
             .map_err(|_| {
                 AmplifyError::new(INVALID_ARGUMENT, "the bucket region makes no valid URL")
@@ -172,6 +180,64 @@ impl S3Signer {
     pub fn get_object(&self, key: &str) -> S3Request {
         let url = self.presign_get(key, REQUEST_EXPIRES);
         request("GET", url, Vec::new(), Vec::new())
+    }
+
+    pub fn get_range(&self, key: &str, range: Range<u64>, etag: Option<&str>) -> S3Request {
+        let mut request = self.get_object(key);
+        request
+            .headers
+            .push(("Range".to_owned(), byte_range(&range)));
+        if let Some(etag) = etag {
+            request
+                .headers
+                .push(("If-Match".to_owned(), etag.to_owned()));
+        }
+        request
+    }
+
+    pub fn list_parts(&self, key: &str, upload_id: &str, marker: Option<u16>) -> S3Request {
+        let mut action = ListParts::new(&self.bucket, Some(&self.credentials), key, upload_id);
+        if let Some(marker) = marker {
+            action.set_part_number_marker(marker);
+        }
+        let url = action.sign_with_time(REQUEST_EXPIRES, &self.time);
+        request("GET", url.into(), Vec::new(), Vec::new())
+    }
+
+    pub fn copy_object(&self, key: &str, copy_source: &str) -> S3Request {
+        let mut action = self.bucket.put_object(Some(&self.credentials), key);
+        action
+            .headers_mut()
+            .insert("x-amz-copy-source", copy_source.to_owned());
+        let url = action.sign_with_time(REQUEST_EXPIRES, &self.time);
+        let headers = vec![("x-amz-copy-source".to_owned(), copy_source.to_owned())];
+        request("PUT", url.into(), headers, Vec::new())
+    }
+
+    pub fn upload_part_copy(
+        &self,
+        key: &str,
+        part_number: u16,
+        upload_id: &str,
+        copy_source: &str,
+        range: Range<u64>,
+        etag: Option<&str>,
+    ) -> S3Request {
+        let mut headers = vec![
+            ("x-amz-copy-source".to_owned(), copy_source.to_owned()),
+            ("x-amz-copy-source-range".to_owned(), byte_range(&range)),
+        ];
+        if let Some(etag) = etag {
+            headers.push(("x-amz-copy-source-if-match".to_owned(), etag.to_owned()));
+        }
+        let mut action =
+            self.bucket
+                .upload_part(Some(&self.credentials), key, part_number, upload_id);
+        for (name, value) in &headers {
+            action.headers_mut().insert(name.clone(), value.clone());
+        }
+        let url = action.sign_with_time(REQUEST_EXPIRES, &self.time);
+        request("PUT", url.into(), headers, Vec::new())
     }
 
     pub fn head_object(&self, key: &str) -> S3Request {
@@ -311,6 +377,77 @@ pub fn part_ranges(total: usize) -> Vec<Range<usize>> {
         .step_by(size)
         .map(|start| start..(start + size).min(total))
         .collect()
+}
+
+fn byte_range(range: &Range<u64>) -> String {
+    format!("bytes={}-{}", range.start, range.end.saturating_sub(1))
+}
+
+pub fn ranges(total: u64, min_size: u64) -> Vec<Range<u64>> {
+    let size = min_size.max(total.div_ceil(MAX_PARTS as u64)).max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < total {
+        let end = total.min(start.saturating_add(size));
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+pub fn copy_source(bucket_name: &str, key: &str) -> String {
+    let mut source = format!("{bucket_name}/");
+    for byte in key.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
+            source.push(char::from(byte));
+        } else {
+            source.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    source
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedPart {
+    pub number: u16,
+    pub size: u64,
+    pub etag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PartsPage {
+    pub parts: Vec<UploadedPart>,
+    pub next_marker: Option<u16>,
+}
+
+pub fn parse_parts_page(body: &str) -> Result<PartsPage, AmplifyError> {
+    let page = ListParts::parse_response(body)
+        .map_err(|_| AmplifyError::new(PARSE_ERROR, "the ListParts answer is not valid XML"))?;
+    Ok(PartsPage {
+        parts: page
+            .parts
+            .into_iter()
+            .map(|part| UploadedPart {
+                number: part.number,
+                size: part.size,
+                etag: part.etag,
+            })
+            .collect(),
+        next_marker: page.next_part_number_marker,
+    })
+}
+
+pub fn parse_copy(body: &str, key: &str) -> Result<String, AmplifyError> {
+    if body.contains("<Error>") {
+        return Err(map_s3_error(200, body, key));
+    }
+    xml_text(body, "ETag")
+        .map(|etag| {
+            etag.replace("&quot;", "\"")
+                .replace("&#34;", "\"")
+                .replace("&amp;", "&")
+        })
+        .ok_or_else(|| AmplifyError::new(PARSE_ERROR, "the copy answer has no ETag"))
 }
 
 /// Clamps a presigned URL lifetime to S3's 7 days and to the credentials' expiry.

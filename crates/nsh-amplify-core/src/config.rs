@@ -26,6 +26,28 @@ pub struct AuthOutputs {
     pub user_verification_types: Vec<String>,
     pub mfa_configuration: Option<String>,
     pub mfa_methods: Vec<String>,
+    pub password_policy: Option<PasswordPolicy>,
+    pub oauth: Option<OAuthOutputs>,
+    pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PasswordPolicy {
+    pub min_length: Option<u64>,
+    pub require_lowercase: bool,
+    pub require_uppercase: bool,
+    pub require_numbers: bool,
+    pub require_symbols: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthOutputs {
+    pub domain: String,
+    pub identity_providers: Vec<String>,
+    pub scopes: Vec<String>,
+    pub redirect_sign_in_uri: Vec<String>,
+    pub redirect_sign_out_uri: Vec<String>,
+    pub response_type: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -170,7 +192,60 @@ fn auth(section: &Section<'_>) -> Result<AuthOutputs, AmplifyError> {
         user_verification_types: section.strings("user_verification_types")?,
         mfa_configuration: section.string("mfa_configuration")?,
         mfa_methods: section.strings("mfa_methods")?,
+        password_policy: section
+            .section("password_policy")?
+            .map(|s| password_policy(&s))
+            .transpose()?,
+        oauth: section.section("oauth")?.map(|s| oauth(&s)).transpose()?,
+        groups: group_names(section)?,
     })
+}
+
+fn password_policy(section: &Section<'_>) -> Result<PasswordPolicy, AmplifyError> {
+    let flag = |key| section.boolean(key).map(|flag| flag.unwrap_or(false));
+    Ok(PasswordPolicy {
+        min_length: section.present("min_length").and_then(JsonValue::as_u64),
+        require_lowercase: flag("require_lowercase")?,
+        require_uppercase: flag("require_uppercase")?,
+        require_numbers: flag("require_numbers")?,
+        require_symbols: flag("require_symbols")?,
+    })
+}
+
+fn oauth(section: &Section<'_>) -> Result<OAuthOutputs, AmplifyError> {
+    Ok(OAuthOutputs {
+        domain: section.required("domain")?,
+        identity_providers: section.strings("identity_providers")?,
+        scopes: section.strings("scopes")?,
+        redirect_sign_in_uri: section.strings("redirect_sign_in_uri")?,
+        redirect_sign_out_uri: section.strings("redirect_sign_out_uri")?,
+        response_type: section
+            .string("response_type")?
+            .unwrap_or_else(|| "code".to_owned()),
+    })
+}
+
+fn group_names(section: &Section<'_>) -> Result<Vec<String>, AmplifyError> {
+    let shaped = || {
+        shape(format!(
+            "{} is not an array of objects",
+            section.name("groups")
+        ))
+    };
+    match section.present("groups") {
+        None => Ok(Vec::new()),
+        Some(JsonValue::Array(items)) => items
+            .iter()
+            .map(|item| item.as_object().ok_or_else(shaped))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|objects| {
+                objects
+                    .into_iter()
+                    .flat_map(|object| object.keys().cloned())
+                    .collect()
+            }),
+        Some(_) => Err(shaped()),
+    }
 }
 
 fn data(section: &Section<'_>) -> Result<DataOutputs, AmplifyError> {
@@ -319,6 +394,35 @@ fn shape(message: impl Into<String>) -> AmplifyError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn oauth_password_policy_and_groups_are_read() {
+        let outputs = from_value(&json!({ "version": "1.4", "auth": {
+            "aws_region": "us-east-1",
+            "user_pool_id": "us-east-1_A",
+            "user_pool_client_id": "c",
+            "password_policy": { "min_length": 8, "require_numbers": true },
+            "oauth": {
+                "domain": "example.auth.us-east-1.amazoncognito.com",
+                "identity_providers": ["GOOGLE"],
+                "scopes": ["openid"],
+                "redirect_sign_in_uri": ["myapp://signin"],
+                "redirect_sign_out_uri": ["myapp://signout"],
+                "response_type": "code"
+            },
+            "groups": [{ "ADMINS": { "precedence": 0 } }, { "USERS": { "precedence": 1 } }]
+        }}))
+        .unwrap();
+        let auth = outputs.auth.unwrap();
+        let policy = auth.password_policy.unwrap();
+        assert_eq!(policy.min_length, Some(8));
+        assert!(policy.require_numbers && !policy.require_symbols);
+        let oauth = auth.oauth.unwrap();
+        assert_eq!(oauth.domain, "example.auth.us-east-1.amazoncognito.com");
+        assert_eq!(oauth.identity_providers, ["GOOGLE"]);
+        assert_eq!(oauth.redirect_sign_in_uri, ["myapp://signin"]);
+        assert_eq!(auth.groups, ["ADMINS", "USERS"]);
+    }
 
     const FIXTURE: &str = r#"{
         "$schema": "https://example.test/amplify-outputs.schema.json",

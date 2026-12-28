@@ -1,5 +1,6 @@
 import { base64Decode, utf8Decode } from "../core/bytes";
 import { AmplifyError } from "../core/error";
+import { awsDomain } from "../core/partition";
 import type { HttpRequest } from "../core/transport";
 import { AUTH_CODES } from "./error";
 
@@ -9,10 +10,7 @@ export const IDENTITY_TARGET = "AWSCognitoIdentityService";
 // Cognito caps access and ID tokens at one day; anything larger is a broken reply.
 const MAX_EXPIRES_IN_SECS = 86_400;
 
-/** The DNS suffix of the region's AWS partition. */
-export function awsDomain(region: string): string {
-  return region.startsWith("cn-") ? "amazonaws.com.cn" : "amazonaws.com";
-}
+export { awsDomain };
 
 /** The identity-pool `Logins` key for a user pool. */
 export function userPoolProvider(region: string, userPoolId: string): string {

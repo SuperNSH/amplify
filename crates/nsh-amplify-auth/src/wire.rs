@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use nsh_amplify_core::{AmplifyError, HttpRequest};
+use nsh_amplify_core::{AmplifyError, HttpRequest, aws_domain};
 use serde_json::Value as JsonValue;
 
 use crate::error::INVALID_RESPONSE;
@@ -9,15 +9,6 @@ pub(crate) const IDENTITY_TARGET: &str = "AWSCognitoIdentityService";
 
 // Cognito caps access and ID tokens at one day; anything larger is a broken reply.
 const MAX_EXPIRES_IN_SECS: i64 = 86_400;
-
-/// The DNS suffix of the region's AWS partition.
-pub(crate) fn aws_domain(region: &str) -> &'static str {
-    if region.starts_with("cn-") {
-        "amazonaws.com.cn"
-    } else {
-        "amazonaws.com"
-    }
-}
 
 /// The identity-pool `Logins` key for a user pool.
 pub(crate) fn user_pool_provider(region: &str, user_pool_id: &str) -> String {

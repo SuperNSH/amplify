@@ -1,15 +1,27 @@
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nsh_amplify_core::{
-    AmplifyApp, AmplifyError, AuthOutputs, AwsCredentials, HttpRequest, HttpResponse, now_unix_ms,
+    AmplifyApp, AmplifyError, AuthOutputs, AwsCredentials, HttpRequest, HttpResponse, LocalFuture,
+    ProviderSession, Retry, RetryPolicy, SessionProvider, now_unix_ms, send_with_retry,
     with_timeout,
 };
 use nsh_core::element::create_root;
 use nsh_core::prelude::{Owner, Signal, signal};
 use serde_json::{Value as JsonValue, json};
+
+mod account;
+mod challenge;
+mod redirect;
+
+pub use account::{CodeDelivery, MfaPreference, SignUpResult};
+use challenge::PendingSignIn;
+pub use challenge::{ConfirmSignInOptions, MfaType, SignInChallenge};
+pub use redirect::{Browser, NshBrowser, REDIRECT_TIMEOUT_MS, SignInWithRedirectOptions};
 
 use crate::error::{
     ALREADY_SIGNED_IN, INVALID_ARGUMENT, INVALID_RESPONSE, NO_CURRENT_USER, NOT_CONFIGURED,
@@ -17,8 +29,10 @@ use crate::error::{
 };
 use crate::flight::{Flight, Turn};
 use crate::random::{RandomSource, SystemRandom};
-use crate::srp::SrpClient;
-use crate::store::{KeyValueStore, StoredSession, guest_identity_key, session_key, store_failed};
+use crate::store::{
+    AsyncKeyValueStore, KeyValueStore, StoredSession, guest_identity_key, read_marker, session_key,
+    signed_in_marker, store_failed,
+};
 use crate::wire::{
     authentication_result, identity_request, jwt_claims, missing, required_string,
     user_pool_provider, user_pools_request,
@@ -95,6 +109,13 @@ pub struct AuthSession {
     pub credentials: Option<AwsCredentials>,
     pub identity_id: Option<String>,
     pub user_sub: Option<String>,
+    pub groups: Vec<String>,
+    pub credentials_error: Option<AmplifyError>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignOutOptions {
+    pub global: bool,
 }
 
 #[derive(Clone)]
@@ -120,25 +141,229 @@ impl Drop for SignInGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Load {
+    Ready,
+    Stored,
+    Migrate,
+}
+
 /// The session and its epoch, which every sign-in and sign-out advances: a call
 /// that began in an older epoch must not write its result.
 struct SessionState {
     session: Option<StoredSession>,
     epoch: u64,
+    load: Load,
 }
+
+#[derive(Clone)]
+struct Vault {
+    plain: Arc<dyn KeyValueStore>,
+    secure: Option<Rc<dyn AsyncKeyValueStore>>,
+}
+
+impl Vault {
+    async fn read(&self, key: &str) -> Result<Option<String>, AmplifyError> {
+        match &self.secure {
+            Some(secure) => secure.get(key).await,
+            None => Ok(self.plain.get(key)),
+        }
+    }
+
+    async fn write(&self, key: &str, value: String) -> Result<(), AmplifyError> {
+        match &self.secure {
+            Some(secure) => secure.set(key, value).await,
+            None => self.plain.set(key, value),
+        }
+    }
+
+    async fn remove(&self, key: &str) -> Result<(), AmplifyError> {
+        match &self.secure {
+            Some(secure) => secure.remove(key).await,
+            None => self.plain.remove(key),
+        }
+    }
+
+    async fn persist(
+        &self,
+        key: &str,
+        session: &StoredSession,
+        new: bool,
+    ) -> Result<(), AmplifyError> {
+        let Some(secure) = &self.secure else {
+            return self.plain.set(key, session.encode());
+        };
+        match secure.set(key, session.encode()).await {
+            Ok(()) => self
+                .plain
+                .set(key, signed_in_marker(&session.username, &session.user_id)),
+            Err(error) => {
+                let unmigrated = !new
+                    && self
+                        .plain
+                        .get(key)
+                        .as_deref()
+                        .and_then(StoredSession::decode)
+                        .is_some_and(|old| old.user_id == session.user_id);
+                if unmigrated {
+                    self.plain.set(key, session.encode())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn migrate(&self, key: &str, session: &StoredSession) {
+        let Some(secure) = &self.secure else {
+            return;
+        };
+        let record = session.encode();
+        if secure.set(key, record.clone()).await.is_ok()
+            && secure.get(key).await.ok().flatten().as_ref() == Some(&record)
+        {
+            let _ = self
+                .plain
+                .set(key, signed_in_marker(&session.username, &session.user_id));
+        }
+    }
+}
+
+struct Cleanup {
+    refresh_token: Option<String>,
+    revoke: bool,
+    logout_url: Option<String>,
+}
+
+struct Shared {
+    app: AmplifyApp,
+    config: AuthOutputs,
+    vault: Vault,
+    env: AuthEnv,
+    writes: tokio::sync::Mutex<()>,
+    cleanups: RefCell<Vec<Cleanup>>,
+    retry: RefCell<RetryPolicy>,
+    browser: RefCell<Rc<dyn Browser>>,
+}
+
+impl Shared {
+    async fn run_cleanups(&self) -> Result<(), AmplifyError> {
+        let mut outcome = Ok(());
+        let mut revocations = Vec::new();
+        let mut logouts = Vec::new();
+        {
+            let _writes = self.writes.lock().await;
+            let pending = std::mem::take(&mut *self.cleanups.borrow_mut());
+            let key = session_key(&self.config.user_pool_client_id);
+            for cleanup in pending {
+                let mut token = cleanup.refresh_token;
+                if let Some(secure) = &self.vault.secure {
+                    if token.is_none() {
+                        token = secure
+                            .get(&key)
+                            .await
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            .and_then(StoredSession::decode)
+                            .map(|session| session.refresh_token);
+                    }
+                    if secure.remove(&key).await.is_err() {
+                        outcome = Err(store_failed(
+                            "the device still holds the signed-out session",
+                        ));
+                    }
+                }
+                revocations.extend(token.filter(|_| cleanup.revoke));
+                logouts.extend(cleanup.logout_url);
+            }
+        }
+        for token in revocations {
+            let body = json!({
+                "ClientId": self.config.user_pool_client_id,
+                "Token": token,
+            });
+            if let Err(error) = self.user_pools("RevokeToken", &body).await {
+                self.hub("tokenRevoke_failure", json!({ "code": error.code }));
+            }
+        }
+        for url in logouts {
+            let open = self.browser.borrow().open(url);
+            open.await;
+        }
+        outcome
+    }
+
+    async fn user_pools(&self, action: &str, body: &JsonValue) -> Result<JsonValue, AmplifyError> {
+        self.call(user_pools_request(&self.config.aws_region, action, body))
+            .await
+    }
+
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, AmplifyError> {
+        let idempotent = request.headers.iter().any(|(name, value)| {
+            name == "X-Amz-Target"
+                && IDEMPOTENT_ACTIONS
+                    .iter()
+                    .any(|action| value.ends_with(action))
+        });
+        let retry = if idempotent {
+            Retry::Idempotent
+        } else {
+            Retry::Throttled
+        };
+        let policy = *self.retry.borrow();
+        send_with_retry(&policy, retry, || self.env.transport.send(request.clone())).await
+    }
+
+    async fn call(&self, request: HttpRequest) -> Result<JsonValue, AmplifyError> {
+        let response = self.send(request).await?;
+        let text = response.text();
+        if !response.ok() {
+            let body_type = serde_json::from_str::<JsonValue>(&text)
+                .ok()
+                .and_then(|reply| {
+                    reply
+                        .get("__type")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned)
+                });
+            let wire = body_type.or_else(|| response.header("x-amzn-errortype").map(str::to_owned));
+            return Err(wire_error(response.status(), wire.as_deref()));
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_str::<JsonValue>(&text)
+            .ok()
+            .filter(JsonValue::is_object)
+            .ok_or_else(|| AmplifyError::new(INVALID_RESPONSE, "the reply is not a JSON object"))
+    }
+
+    fn hub(&self, event: &str, payload: JsonValue) {
+        self.app.events().dispatch(HUB_CHANNEL, event, payload);
+    }
+}
+
+const IDEMPOTENT_ACTIONS: [&str; 5] = [
+    ".GetId",
+    ".GetCredentialsForIdentity",
+    ".GetTokensFromRefreshToken",
+    ".GetUser",
+    ".RevokeToken",
+];
 
 type CredentialsOutcome = (Option<String>, Result<CachedCredentials, AmplifyError>);
 
 pub struct Auth {
-    app: AmplifyApp,
-    config: AuthOutputs,
-    store: Arc<dyn KeyValueStore>,
-    env: AuthEnv,
+    shared: Rc<Shared>,
     user: Signal<Option<AuthUser>>,
-    _owner: Owner,
+    owner: Owner,
     state: Mutex<SessionState>,
     credentials: Mutex<Option<CachedCredentials>>,
+    pending: RefCell<Option<PendingSignIn>>,
+    redirect_wait: RefCell<Option<tokio::sync::oneshot::Sender<()>>>,
     signing_in: AtomicBool,
+    loading: Flight<Result<(), AmplifyError>>,
     refreshing: Flight<Result<StoredSession, AmplifyError>>,
     identifying: Flight<CredentialsOutcome>,
 }
@@ -146,7 +371,7 @@ pub struct Auth {
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Auth")
-            .field("user_pool_id", &self.config.user_pool_id)
+            .field("user_pool_id", &self.shared.config.user_pool_id)
             .field("signed_in", &self.current_user().is_some())
             .finish_non_exhaustive()
     }
@@ -162,31 +387,146 @@ impl Auth {
         store: Arc<dyn KeyValueStore>,
         env: AuthEnv,
     ) -> Result<Self, AmplifyError> {
+        let secure = store.secure_upgrade();
+        Self::build(app, store, secure, env)
+    }
+
+    pub fn with_secure_store(
+        app: AmplifyApp,
+        secure: Rc<dyn AsyncKeyValueStore>,
+        store: Arc<dyn KeyValueStore>,
+        env: AuthEnv,
+    ) -> Result<Self, AmplifyError> {
+        Self::build(app, store, Some(secure), env)
+    }
+
+    fn build(
+        app: AmplifyApp,
+        plain: Arc<dyn KeyValueStore>,
+        secure: Option<Rc<dyn AsyncKeyValueStore>>,
+        env: AuthEnv,
+    ) -> Result<Self, AmplifyError> {
         let config = app.outputs().auth.clone().ok_or_else(|| {
             AmplifyError::new(NOT_CONFIGURED, "amplify_outputs has no auth section")
         })?;
-        let restored = store
-            .get(&session_key(&config.user_pool_client_id))
-            .as_deref()
-            .and_then(StoredSession::decode);
-        let first_user = restored.as_ref().map(user_of);
-        let (_owner, user) = create_root(|| signal(first_user));
+        let text = plain.get(&session_key(&config.user_pool_client_id));
+        let restored = text.as_deref().and_then(StoredSession::decode);
+        let marked = match (&secure, &restored) {
+            (Some(_), None) => text.as_deref().and_then(read_marker),
+            _ => None,
+        };
+        let load = match (&secure, &restored, &marked) {
+            (Some(_), Some(_), _) => Load::Migrate,
+            (_, _, Some(_)) => Load::Stored,
+            _ => Load::Ready,
+        };
+        let first_user = restored
+            .as_ref()
+            .map(user_of)
+            .or_else(|| marked.map(|(username, user_id)| AuthUser { username, user_id }));
+        let (owner, user) = create_root(|| signal(first_user));
         Ok(Self {
-            app,
-            config,
-            store,
-            env,
+            shared: Rc::new(Shared {
+                app,
+                config,
+                vault: Vault { plain, secure },
+                env,
+                writes: tokio::sync::Mutex::new(()),
+                cleanups: RefCell::new(Vec::new()),
+                retry: RefCell::new(RetryPolicy::default()),
+                browser: RefCell::new(Rc::new(NshBrowser)),
+            }),
             user,
-            _owner,
+            owner,
             state: Mutex::new(SessionState {
                 session: restored,
                 epoch: 0,
+                load,
             }),
             credentials: Mutex::new(None),
+            pending: RefCell::new(None),
+            redirect_wait: RefCell::new(None),
             signing_in: AtomicBool::new(false),
+            loading: Flight::new(),
             refreshing: Flight::new(),
             identifying: Flight::new(),
         })
+    }
+
+    pub fn with_retry(self, retry: RetryPolicy) -> Self {
+        *self.shared.retry.borrow_mut() = retry;
+        self
+    }
+
+    pub fn with_browser(self, browser: Rc<dyn Browser>) -> Self {
+        *self.shared.browser.borrow_mut() = browser;
+        self
+    }
+
+    pub async fn auth_state_ready(&self) -> Result<(), AmplifyError> {
+        let _ = self.shared.run_cleanups().await;
+        loop {
+            if self.load_state() == Load::Ready {
+                return Ok(());
+            }
+            match self.loading.join() {
+                Turn::Lead(leader) => {
+                    let outcome = self.load().await;
+                    leader.land(outcome.clone());
+                    return outcome;
+                }
+                Turn::Follow(round) => {
+                    if let Some(outcome) = self.loading.wait(round).await {
+                        return outcome;
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_state(&self) -> Load {
+        self.state.lock().expect("session lock").load
+    }
+
+    async fn load(&self) -> Result<(), AmplifyError> {
+        let key = session_key(&self.shared.config.user_pool_client_id);
+        let _writes = self.shared.writes.lock().await;
+        let (load, epoch, session) = {
+            let state = self.state.lock().expect("session lock");
+            (state.load, state.epoch, state.session.clone())
+        };
+        let vault = &self.shared.vault;
+        let restored = match load {
+            Load::Ready => return Ok(()),
+            Load::Migrate => {
+                if let Some(session) = &session {
+                    vault.migrate(&key, session).await;
+                }
+                session
+            }
+            Load::Stored => vault
+                .read(&key)
+                .await?
+                .as_deref()
+                .and_then(StoredSession::decode),
+        };
+        let mut state = self.state.lock().expect("session lock");
+        if state.epoch != epoch {
+            let _ = vault.plain.remove(&key);
+            return Ok(());
+        }
+        state.load = Load::Ready;
+        state.session = restored.clone();
+        drop(state);
+        match restored {
+            Some(session) => self.user.set(Some(user_of(&session))),
+            None => {
+                let _ = vault.plain.remove(&key);
+                self.user.set(None);
+                self.shared.hub("signedOut", JsonValue::Null);
+            }
+        }
+        Ok(())
     }
 
     /// The signed-in user as a signal: bindings that read it re-run on sign-in and sign-out.
@@ -202,129 +542,108 @@ impl Auth {
     pub async fn sign_in(&self, username: &str, password: &str) -> Result<AuthUser, AmplifyError> {
         require_text(username, "username")?;
         require_text(password, "password")?;
-        let already =
-            || AmplifyError::new(ALREADY_SIGNED_IN, "a user is signed in; sign out first");
-        if self.snapshot().is_some() {
-            return Err(already());
-        }
+        self.auth_state_ready().await?;
+        self.require_signed_out()?;
         let _guard = SignInGuard::acquire(&self.signing_in)?;
-        let epoch = {
-            let state = self.state.lock().expect("session lock");
-            if state.session.is_some() {
-                return Err(already());
-            }
-            state.epoch
-        };
-        let srp = SrpClient::new(&self.config.user_pool_id, self.env.random.as_ref())?;
-        let client_id = &self.config.user_pool_client_id;
-        // Amplify v6 sends no CHALLENGE_NAME in AuthParameters; Cognito infers SRP_A.
-        let reply = self
-            .call(user_pools_request(
-                &self.config.aws_region,
-                "InitiateAuth",
-                &json!({
-                    "AuthFlow": "USER_SRP_AUTH",
-                    "ClientId": client_id,
-                    "AuthParameters": { "USERNAME": username, "SRP_A": srp.srp_a() },
-                }),
-            ))
-            .await?;
-        match reply.get("ChallengeName").and_then(JsonValue::as_str) {
-            Some("PASSWORD_VERIFIER") => {}
-            Some(other) => return Err(unsupported(other)),
-            None => return Err(missing("ChallengeName")),
+        let epoch = self.snapshot_and_epoch().1;
+        self.require_signed_out()?;
+        self.pending.replace(None);
+        self.password_sign_in(epoch, username, password).await
+    }
+
+    fn require_signed_out(&self) -> Result<(), AmplifyError> {
+        match self.snapshot() {
+            Some(_) => Err(AmplifyError::new(
+                ALREADY_SIGNED_IN,
+                "a user is signed in; sign out first",
+            )),
+            None => Ok(()),
         }
-        let params = reply
-            .get("ChallengeParameters")
-            .ok_or_else(|| missing("ChallengeParameters"))?;
-        let user_id_for_srp = required_string(params, "USER_ID_FOR_SRP")?;
-        let claim = srp.password_claim(
-            user_id_for_srp,
-            password,
-            required_string(params, "SALT")?,
-            required_string(params, "SRP_B")?,
-            required_string(params, "SECRET_BLOCK")?,
-            (self.env.clock)(),
-        )?;
-        let mut body = json!({
-            "ChallengeName": "PASSWORD_VERIFIER",
-            "ClientId": client_id,
-            "ChallengeResponses": {
-                "USERNAME": user_id_for_srp,
-                "PASSWORD_CLAIM_SECRET_BLOCK": claim.secret_block,
-                "TIMESTAMP": claim.timestamp,
-                "PASSWORD_CLAIM_SIGNATURE": claim.signature,
-            },
-        });
-        if let Some(session) = reply.get("Session").filter(|s| s.is_string()) {
-            body["Session"] = session.clone();
-        }
-        let reply = self
-            .call(user_pools_request(
-                &self.config.aws_region,
-                "RespondToAuthChallenge",
-                &body,
-            ))
-            .await?;
-        if let Some(name) = reply.get("ChallengeName").and_then(JsonValue::as_str) {
-            return Err(unsupported(name));
-        }
-        let tokens = authentication_result(&reply)?;
-        let refresh_token = tokens
-            .refresh_token
-            .ok_or_else(|| missing("RefreshToken"))?;
-        let claims = jwt_claims(&tokens.access_token).unwrap_or(JsonValue::Null);
-        let user_id = claims
-            .get("sub")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| missing("sub claim in the access token"))?;
-        let username = claims
-            .get("username")
-            .and_then(JsonValue::as_str)
-            .unwrap_or(user_id_for_srp);
-        let session = StoredSession {
-            username: username.to_owned(),
-            user_id: user_id.to_owned(),
-            access_token: tokens.access_token,
-            id_token: tokens.id_token,
-            refresh_token,
-            expires_at_ms: expiry((self.env.clock)(), tokens.expires_in_secs),
-            identity_id: None,
-        };
-        let user = user_of(&session);
-        self.begin_session(epoch, session)?;
-        *self.credentials.lock().expect("credentials lock") = None;
-        self.user.set(Some(user.clone()));
-        self.hub(
-            "signedIn",
-            json!({ "username": user.username, "userId": user.user_id }),
-        );
-        Ok(user)
     }
 
     /// Signs out on this device and abandons any call in flight; an error means the device may still
     /// hold the record. The guest identity id stays for the next guest.
     pub fn sign_out(&self) -> Result<(), AmplifyError> {
-        let (had_session, stored) = {
+        let outcome = self.sign_out_locally(true);
+        self.clean_up_later();
+        outcome
+    }
+
+    pub async fn sign_out_with(&self, options: SignOutOptions) -> Result<(), AmplifyError> {
+        let _ = self.auth_state_ready().await;
+        let global = if options.global {
+            self.global_sign_out().await
+        } else {
+            Ok(())
+        };
+        let local = self.sign_out_locally(true);
+        let cleaned = self.shared.run_cleanups().await;
+        local.and(cleaned).and(global)
+    }
+
+    async fn global_sign_out(&self) -> Result<(), AmplifyError> {
+        let access_token = self.access_token().await?;
+        self.shared
+            .user_pools("GlobalSignOut", &json!({ "AccessToken": access_token }))
+            .await
+            .map(|_| ())
+    }
+
+    fn sign_out_locally(&self, revoke: bool) -> Result<(), AmplifyError> {
+        let (session, had_session, stored) = {
             let mut state = self.state.lock().expect("session lock");
             state.epoch += 1;
-            let had_session = state.session.take().is_some();
-            let key = session_key(&self.config.user_pool_client_id);
-            // An empty record restores as no session, so it stands in for a refused removal.
-            let stored = self
-                .store
+            let session = state.session.take();
+            let had_session = session.is_some() || state.load == Load::Stored;
+            state.load = Load::Ready;
+            let key = session_key(&self.shared.config.user_pool_client_id);
+            let plain = &self.shared.vault.plain;
+            // why: an empty record restores as no session, so it stands in for a refused removal.
+            let stored = plain
                 .remove(&key)
-                .or_else(|_| self.store.set(&key, String::new()));
-            (had_session, stored)
+                .or_else(|_| plain.set(&key, String::new()));
+            (session, had_session, stored)
         };
+        self.loading.reset();
         self.refreshing.reset();
         self.identifying.reset();
+        self.pending.replace(None);
         *self.credentials.lock().expect("credentials lock") = None;
+        self.shared.cleanups.borrow_mut().push(Cleanup {
+            logout_url: session
+                .as_ref()
+                .filter(|session| session.oauth)
+                .and_then(|_| redirect::logout_url(&self.shared.config)),
+            refresh_token: session.map(|session| session.refresh_token),
+            revoke: revoke && had_session,
+        });
         self.user.set(None);
         if had_session {
-            self.hub("signedOut", JsonValue::Null);
+            self.shared.hub("signedOut", JsonValue::Null);
         }
         stored.map_err(|_| store_failed("the device still holds the signed-out session"))
+    }
+
+    fn clean_up_later(&self) {
+        let shared = Rc::clone(&self.shared);
+        let task: LocalFuture<'static, ()> = Box::pin(async move {
+            let _ = shared.run_cleanups().await;
+        });
+        // why: NSH panics on spawn outside its engine; the next call then runs the cleanup.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.owner.run(|| {
+                nsh_core::prelude::spawn(task);
+            });
+        }));
+    }
+
+    async fn access_token(&self) -> Result<String, AmplifyError> {
+        self.auth_state_ready().await?;
+        let session = self.snapshot().ok_or_else(no_current_user)?;
+        if self.due(&session) {
+            return Ok(self.refresh(false).await?.access_token);
+        }
+        Ok(session.access_token)
     }
 
     /// Tokens (refreshed when due or forced) and, with an identity pool, AWS credentials.
@@ -332,16 +651,22 @@ impl Auth {
         &self,
         force_refresh: bool,
     ) -> Result<AuthSession, AmplifyError> {
+        self.auth_state_ready().await?;
         let mut session = self.snapshot();
         if let Some(current) = &session
             && (force_refresh || self.due(current))
         {
             session = Some(self.refresh(force_refresh).await?);
         }
-        let identity = self
-            .credentials_for(session.as_ref(), force_refresh)
-            .await?;
+        let (identity, credentials_error) =
+            match self.credentials_for(session.as_ref(), force_refresh).await {
+                Ok(identity) => (identity, None),
+                Err(error) if session.is_some() => (None, Some(error)),
+                Err(error) => return Err(error),
+            };
         Ok(AuthSession {
+            groups: session.as_ref().map(groups_of).unwrap_or_default(),
+            credentials_error,
             tokens: session.as_ref().map(|s| AuthTokens {
                 access_token: s.access_token.clone(),
                 id_token: s.id_token.clone(),
@@ -367,8 +692,9 @@ impl Auth {
                         && is_session_lost(&error.code)
                         && self.snapshot_and_epoch().1 == epoch
                     {
-                        // The refresh error is the answer; a store failure would only mask it.
-                        let _ = self.sign_out();
+                        // why: the refresh error is the answer; a store failure would only mask it.
+                        let _ = self.sign_out_locally(false);
+                        self.clean_up_later();
                     }
                     return outcome;
                 }
@@ -388,35 +714,39 @@ impl Auth {
         if !force && !self.due(&current) {
             return Ok(current);
         }
+        let mut body = json!({
+            "ClientId": self.shared.config.user_pool_client_id,
+            "RefreshToken": current.refresh_token,
+        });
+        if let Some(device_key) = &current.device_key {
+            body["DeviceKey"] = json!(device_key);
+        }
         let reply = self
-            .call(user_pools_request(
-                &self.config.aws_region,
-                "GetTokensFromRefreshToken",
-                &json!({
-                    "ClientId": self.config.user_pool_client_id,
-                    "RefreshToken": current.refresh_token,
-                }),
-            ))
+            .shared
+            .user_pools("GetTokensFromRefreshToken", &body)
             .await
             .and_then(|reply| authentication_result(&reply));
         let tokens = match reply {
             Ok(tokens) => tokens,
             Err(error) => {
-                self.hub("tokenRefresh_failure", json!({ "code": error.code }));
+                self.shared
+                    .hub("tokenRefresh_failure", json!({ "code": error.code }));
                 return Err(error);
             }
         };
-        let expires_at_ms = expiry((self.env.clock)(), tokens.expires_in_secs);
-        let next = self.update_session(epoch, |session| StoredSession {
-            access_token: tokens.access_token,
-            id_token: tokens.id_token,
-            refresh_token: tokens
-                .refresh_token
-                .unwrap_or_else(|| session.refresh_token.clone()),
-            expires_at_ms,
-            ..session.clone()
-        })?;
-        self.hub("tokenRefresh", JsonValue::Null);
+        let expires_at_ms = expiry((self.shared.env.clock)(), tokens.expires_in_secs);
+        let next = self
+            .update_session(epoch, |session| StoredSession {
+                access_token: tokens.access_token,
+                id_token: tokens.id_token,
+                refresh_token: tokens
+                    .refresh_token
+                    .unwrap_or_else(|| session.refresh_token.clone()),
+                expires_at_ms,
+                ..session.clone()
+            })
+            .await?;
+        self.shared.hub("tokenRefresh", JsonValue::Null);
         Ok(next)
     }
 
@@ -425,15 +755,15 @@ impl Auth {
         session: Option<&StoredSession>,
         force: bool,
     ) -> Result<Option<CachedCredentials>, AmplifyError> {
-        let Some(pool_id) = self.config.identity_pool_id.as_deref() else {
+        let Some(pool_id) = self.shared.config.identity_pool_id.as_deref() else {
             return Ok(None);
         };
-        if session.is_none() && !self.config.unauthenticated_identities_enabled {
+        if session.is_none() && !self.shared.config.unauthenticated_identities_enabled {
             return Ok(None);
         }
         let user_id = session.map(|s| s.user_id.clone());
         if !force {
-            let now = (self.env.clock)();
+            let now = (self.shared.env.clock)();
             let cached = self.credentials.lock().expect("credentials lock").clone();
             if let Some(cached) = cached.filter(|c| {
                 c.user_id == user_id
@@ -468,7 +798,10 @@ impl Auth {
         let epoch = self.snapshot_and_epoch().1;
         // Guests send no Logins key at all; an empty map is a different (failing) request.
         let logins = session.map(|s| {
-            let provider = user_pool_provider(&self.config.aws_region, &self.config.user_pool_id);
+            let provider = user_pool_provider(
+                &self.shared.config.aws_region,
+                &self.shared.config.user_pool_id,
+            );
             json!({ provider: s.id_token })
         });
         let with_logins = |mut body: JsonValue| {
@@ -479,32 +812,39 @@ impl Auth {
         };
         let region = pool_id
             .split_once(':')
-            .map_or(self.config.aws_region.as_str(), |(r, _)| r);
+            .map_or(self.shared.config.aws_region.as_str(), |(r, _)| r);
         let known = match session {
             Some(s) => s.identity_id.clone(),
             None => self
-                .store
-                .get(&guest_identity_key(&self.config.user_pool_client_id)),
+                .shared
+                .vault
+                .plain
+                .get(&guest_identity_key(&self.shared.config.user_pool_client_id)),
         };
         let identity_id = match known {
             Some(id) => id,
             None => {
                 let body = with_logins(json!({ "IdentityPoolId": pool_id }));
-                let reply = self.call(identity_request(region, "GetId", &body)).await?;
+                let reply = self
+                    .shared
+                    .call(identity_request(region, "GetId", &body))
+                    .await?;
                 let id = required_string(&reply, "IdentityId")?.to_owned();
-                self.remember_identity(epoch, session.is_some(), Some(&id));
+                self.remember_identity(epoch, session.is_some(), Some(&id))
+                    .await;
                 id
             }
         };
         let body = with_logins(json!({ "IdentityId": identity_id }));
         let reply = match self
+            .shared
             .call(identity_request(region, "GetCredentialsForIdentity", &body))
             .await
         {
             Ok(reply) => reply,
             Err(error) => {
                 if error.code == RESOURCE_NOT_FOUND {
-                    self.remember_identity(epoch, session.is_some(), None);
+                    self.remember_identity(epoch, session.is_some(), None).await;
                 }
                 return Err(error);
             }
@@ -542,42 +882,23 @@ impl Auth {
         Ok(cached)
     }
 
-    // Best effort: losing the id only costs a fresh identity on the next call.
-    fn remember_identity(&self, epoch: u64, signed_in: bool, identity_id: Option<&str>) {
+    async fn remember_identity(&self, epoch: u64, signed_in: bool, identity_id: Option<&str>) {
         if signed_in {
             let identity_id = identity_id.map(str::to_owned);
-            let _ = self.update_session(epoch, |session| StoredSession {
-                identity_id,
-                ..session.clone()
-            });
+            let _ = self
+                .update_session(epoch, |session| StoredSession {
+                    identity_id,
+                    ..session.clone()
+                })
+                .await;
             return;
         }
-        let key = guest_identity_key(&self.config.user_pool_client_id);
+        let key = guest_identity_key(&self.shared.config.user_pool_client_id);
+        let plain = &self.shared.vault.plain;
         let _ = match identity_id {
-            Some(id) => self.store.set(&key, id.to_owned()),
-            None => self.store.remove(&key),
+            Some(id) => plain.set(&key, id.to_owned()),
+            None => plain.remove(&key),
         };
-    }
-
-    async fn call(&self, request: HttpRequest) -> Result<JsonValue, AmplifyError> {
-        let response = self.env.transport.send(request).await?;
-        let text = response.text();
-        if !response.ok() {
-            let body_type = serde_json::from_str::<JsonValue>(&text)
-                .ok()
-                .and_then(|reply| {
-                    reply
-                        .get("__type")
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_owned)
-                });
-            let wire = body_type.or_else(|| response.header("x-amzn-errortype").map(str::to_owned));
-            return Err(wire_error(response.status(), wire.as_deref()));
-        }
-        serde_json::from_str::<JsonValue>(&text)
-            .ok()
-            .filter(JsonValue::is_object)
-            .ok_or_else(|| AmplifyError::new(INVALID_RESPONSE, "the reply is not a JSON object"))
     }
 
     fn snapshot(&self) -> Option<StoredSession> {
@@ -590,58 +911,117 @@ impl Auth {
     }
 
     fn due(&self, session: &StoredSession) -> bool {
-        (self.env.clock)() >= session.expires_at_ms - TOKEN_REFRESH_MARGIN_MS
+        (self.shared.env.clock)() >= session.expires_at_ms - TOKEN_REFRESH_MARGIN_MS
     }
 
     /// Stores a new session unless a sign-out ran since `epoch`. A refused write
     /// fails the sign-in: a session only in memory would vanish on the next launch.
-    fn begin_session(&self, epoch: u64, session: StoredSession) -> Result<(), AmplifyError> {
-        let mut state = self.state.lock().expect("session lock");
-        if state.epoch != epoch {
-            return Err(AmplifyError::new(
-                NO_CURRENT_USER,
-                "signed out while the sign-in ran",
-            ));
+    async fn begin_session(&self, epoch: u64, session: StoredSession) -> Result<(), AmplifyError> {
+        let key = session_key(&self.shared.config.user_pool_client_id);
+        let vault = &self.shared.vault;
+        let _writes = self.shared.writes.lock().await;
+        let changed = || AmplifyError::new(NO_CURRENT_USER, "signed out while the sign-in ran");
+        if self.snapshot_and_epoch().1 != epoch {
+            return Err(changed());
         }
-        let key = session_key(&self.config.user_pool_client_id);
-        if let Err(error) = self.store.set(&key, session.encode()) {
-            // An older record must not come back on the next launch in this user's place.
-            let _ = self.store.remove(&key);
+        if let Err(error) = vault.persist(&key, &session, true).await {
+            // why: an older record must not come back on the next launch in this user's place.
+            let _ = vault.plain.remove(&key);
+            let _ = vault.remove(&key).await;
             return Err(error);
         }
-        state.epoch += 1;
-        state.session = Some(session);
+        let raced = {
+            let mut state = self.state.lock().expect("session lock");
+            let raced = state.epoch != epoch;
+            if !raced {
+                state.epoch += 1;
+                state.session = Some(session);
+                state.load = Load::Ready;
+            }
+            raced
+        };
+        if raced {
+            let _ = vault.plain.remove(&key);
+            let _ = vault.remove(&key).await;
+            return Err(changed());
+        }
         Ok(())
     }
 
     /// Rewrites the current session unless a sign-in or sign-out ran since `epoch`.
-    fn update_session(
+    async fn update_session(
         &self,
         epoch: u64,
         next: impl FnOnce(&StoredSession) -> StoredSession,
     ) -> Result<StoredSession, AmplifyError> {
-        let mut state = self.state.lock().expect("session lock");
-        let current = state
-            .session
-            .as_ref()
-            .filter(|_| state.epoch == epoch)
-            .ok_or_else(|| {
-                AmplifyError::new(NO_CURRENT_USER, "the session changed while the call ran")
-            })?;
-        let next = next(current);
-        // Memory moves on even if the device refuses the write: failing here would discard
-        // tokens Cognito has already issued.
-        let _ = self.store.set(
-            &session_key(&self.config.user_pool_client_id),
-            next.encode(),
-        );
-        state.session = Some(next.clone());
+        let changed =
+            || AmplifyError::new(NO_CURRENT_USER, "the session changed while the call ran");
+        let key = session_key(&self.shared.config.user_pool_client_id);
+        let vault = &self.shared.vault;
+        let _writes = self.shared.writes.lock().await;
+        let next = {
+            let state = self.state.lock().expect("session lock");
+            let current = state
+                .session
+                .as_ref()
+                .filter(|_| state.epoch == epoch)
+                .ok_or_else(changed)?;
+            next(current)
+        };
+        // why: Cognito has already issued these tokens, so a refused write must not discard them.
+        let _ = vault.persist(&key, &next, false).await;
+        let raced = {
+            let mut state = self.state.lock().expect("session lock");
+            let raced = state.epoch != epoch;
+            if !raced {
+                state.session = Some(next.clone());
+            }
+            raced
+        };
+        if raced {
+            let _ = vault.plain.remove(&key);
+            return Err(changed());
+        }
         Ok(next)
     }
+}
 
-    fn hub(&self, event: &str, payload: JsonValue) {
-        self.app.events().dispatch(HUB_CHANNEL, event, payload);
+impl SessionProvider for Auth {
+    fn provider_session(
+        &self,
+        force_refresh: bool,
+    ) -> LocalFuture<'_, Result<ProviderSession, AmplifyError>> {
+        Box::pin(async move {
+            let session = self.fetch_auth_session(force_refresh).await?;
+            let (access_token, id_token) = match session.tokens {
+                Some(tokens) => (Some(tokens.access_token), Some(tokens.id_token)),
+                None => (None, None),
+            };
+            Ok(ProviderSession {
+                access_token,
+                id_token,
+                credentials: session.credentials,
+                identity_id: session.identity_id,
+                groups: session.groups,
+                credentials_error: session.credentials_error,
+            })
+        })
     }
+}
+
+fn groups_of(session: &StoredSession) -> Vec<String> {
+    jwt_claims(&session.id_token)
+        .as_ref()
+        .and_then(|claims| claims.get("cognito:groups"))
+        .and_then(JsonValue::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn user_of(session: &StoredSession) -> AuthUser {

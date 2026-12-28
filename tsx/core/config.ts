@@ -11,6 +11,26 @@ export interface AuthOutputs {
   userVerificationTypes: string[];
   mfaConfiguration: string | null;
   mfaMethods: string[];
+  passwordPolicy: PasswordPolicy | null;
+  oauth: OAuthOutputs | null;
+  groups: string[];
+}
+
+export interface PasswordPolicy {
+  minLength: number | null;
+  requireLowercase: boolean;
+  requireUppercase: boolean;
+  requireNumbers: boolean;
+  requireSymbols: boolean;
+}
+
+export interface OAuthOutputs {
+  domain: string;
+  identityProviders: string[];
+  scopes: string[];
+  redirectSignInUri: string[];
+  redirectSignOutUri: string[];
+  responseType: string;
 }
 
 export interface DataOutputs {
@@ -103,7 +123,43 @@ function auth(s: Section): AuthOutputs {
     userVerificationTypes: s.strings("user_verification_types"),
     mfaConfiguration: s.string("mfa_configuration"),
     mfaMethods: s.strings("mfa_methods"),
+    passwordPolicy: passwordPolicy(s.section("password_policy")),
+    oauth: oauth(s.section("oauth")),
+    groups: groupNames(s),
   };
+}
+
+function passwordPolicy(s: Section | null): PasswordPolicy | null {
+  if (s === null) return null;
+  const minLength = s.present("min_length");
+  return {
+    minLength: typeof minLength === "number" ? minLength : null,
+    requireLowercase: s.boolean("require_lowercase") ?? false,
+    requireUppercase: s.boolean("require_uppercase") ?? false,
+    requireNumbers: s.boolean("require_numbers") ?? false,
+    requireSymbols: s.boolean("require_symbols") ?? false,
+  };
+}
+
+function oauth(s: Section | null): OAuthOutputs | null {
+  if (s === null) return null;
+  return {
+    domain: s.required("domain"),
+    identityProviders: s.strings("identity_providers"),
+    scopes: s.strings("scopes"),
+    redirectSignInUri: s.strings("redirect_sign_in_uri"),
+    redirectSignOutUri: s.strings("redirect_sign_out_uri"),
+    responseType: s.string("response_type") ?? "code",
+  };
+}
+
+function groupNames(s: Section): string[] {
+  const value = s.present("groups");
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "object" || item === null)) {
+    throw shape(`${s.path}.groups is not an array of objects`);
+  }
+  return value.flatMap((item) => Object.keys(item as object));
 }
 
 function data(s: Section): DataOutputs {

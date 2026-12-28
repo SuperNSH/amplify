@@ -639,3 +639,115 @@ describe("DataClient over the global WebSocket", () => {
     expect(() => lastSocket()).toThrow();
   });
 });
+
+describe("DataClient requests and reconnects", () => {
+  beforeEach(installFakeSocket);
+
+  const config = { url: GRAPHQL, region: "us-east-1", apiKey: "da2-key", defaultAuthMode: "API_KEY" as const };
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const reply = (status: number, text: string) => ({ status, ok: status < 300, headers: [], text });
+
+  function provider(tokens: string[]) {
+    return {
+      providerSession: async () => ({
+        accessToken: tokens.shift() ?? null,
+        idToken: null,
+        credentials: null,
+        identityId: null,
+        groups: [],
+        credentialsError: null,
+      }),
+    };
+  }
+
+  function ack(socket: FakeSocket, id: string): void {
+    socket.open();
+    socket.message({ type: "connection_ack" });
+    socket.message({ type: "start_ack", id });
+  }
+
+  test("an established subscription reconnects with a fresh token", async () => {
+    const data = new DataClient(config, {
+      auth: provider(["jwt-2"]),
+      reconnect: { baseDelayMs: 1, maxDelayMs: 10_000 },
+    });
+    const log: string[] = [];
+    const subscription = data.subscribe(
+      REQUEST,
+      { mode: "AMAZON_COGNITO_USER_POOLS", token: "jwt-1" },
+      {
+        next: (payload) => log.push(`next ${JSON.stringify(payload)}`),
+        ready: () => log.push("ready"),
+        reconnecting: (error) => log.push(`reconnecting ${error.code}`),
+        error: (error) => log.push(`error ${error.code}`),
+      },
+    );
+    const first = lastSocket();
+    ack(first, subscription.id);
+    first.drop(1006);
+    await wait();
+    const second = lastSocket();
+    expect(second).not.toBe(first);
+    ack(second, subscription.id);
+    const start = second.frames()[1] as { payload: { extensions: { authorization: { Authorization: string } } } };
+    expect(start.payload.extensions.authorization.Authorization).toBe("jwt-2");
+    second.message({ type: "data", id: subscription.id, payload: { data: 1 } });
+    expect(log).toEqual(["ready", `reconnecting ${DATA_CODES.connectionLost}`, "ready", 'next {"data":1}']);
+    data.close();
+  });
+
+  test("unsubscribing while a reconnect waits cancels it", async () => {
+    const data = new DataClient(config, { reconnect: { baseDelayMs: 1, maxDelayMs: 10_000 } });
+    const subscription = data.subscribe(REQUEST, KEY, { next: () => {} });
+    ack(lastSocket(), subscription.id);
+    lastSocket().drop(1006);
+    subscription.unsubscribe();
+    await wait();
+    expect(FakeSocket.instances.length).toBe(1);
+  });
+
+  test("a request that is never answered times out", async () => {
+    let signal: AbortSignal | undefined;
+    const data = new DataClient(config, {
+      requestTimeoutMs: 10,
+      send: (request) => {
+        signal = request.signal;
+        return new Promise(() => {});
+      },
+    });
+    await expect(data.graphql(REQUEST, KEY)).rejects.toMatchObject({ code: "core/timeout" });
+    expect(signal?.aborted).toBe(true);
+  });
+
+  test("a query is retried after a server error and a mutation is not", async () => {
+    let calls = 0;
+    const data = new DataClient(config, {
+      retry: { maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 },
+      send: async () => (++calls === 1 ? reply(500, "{}") : reply(200, '{"data":{"n":1}}')),
+    });
+    expect((await data.graphql(REQUEST, KEY)).data).toEqual({ n: 1 });
+    calls = 0;
+    await expect(data.graphql({ query: "mutation { x }" }, KEY)).rejects.toMatchObject({ code: DATA_CODES.httpError });
+    expect(calls).toBe(1);
+  });
+
+  test("the header comes from the default mode and each call can override it", async () => {
+    const seen: string[] = [];
+    const data = new DataClient(
+      { ...config, defaultAuthMode: "AMAZON_COGNITO_USER_POOLS" },
+      {
+        auth: provider(["jwt-1"]),
+        send: async (request) => {
+          seen.push(request.headers.find(([name]) => name === "authorization" || name === "x-api-key")?.join(" ") ?? "");
+          return reply(200, '{"data":{}}');
+        },
+      },
+    );
+    await data.graphqlWithAuth(REQUEST);
+    await data.graphqlWithAuth(REQUEST, "API_KEY");
+    expect(seen).toEqual(["authorization jwt-1", "x-api-key da2-key"]);
+    await expect(data.graphqlWithAuth(REQUEST)).rejects.toMatchObject({ code: DATA_CODES.missingCredentials });
+    await expect(data.authorization("OPENID_CONNECT")).rejects.toMatchObject({ code: DATA_CODES.invalidAuthMode });
+  });
+});
+
