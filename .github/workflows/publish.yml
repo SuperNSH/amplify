@@ -44,6 +44,9 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Install GTK, which nsh-secure-storage builds with on Linux
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+
       - name: Package and build from the packages
         run: scripts/publish-crates.sh verify
 
