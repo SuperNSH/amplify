@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.1] - 2026-12-30
+
+- Require NSH 0.12.0.
+
 ## [0.5.0] - 2026-12-28
 
 - **Breaking (Rust):** `Auth`, `DataClient` and `EventsClient` are single-threaded (`!Send`). With the `native-socket` feature, `NativeSocket::new()` returns a `Result` and fails with `core/invalid-argument` when no rustls `CryptoProvider` is installed.
