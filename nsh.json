@@ -1,7 +1,7 @@
 {
   "name": "nsh-amplify",
   "version": "0.5.0",
-  "nsh": ">=0.11.1",
+  "nsh": ">=0.12.0",
   "dependencies": {
     "nsh-amplify-auth": { "path": "crates/nsh-amplify-auth" },
     "nsh-amplify-storage": { "path": "crates/nsh-amplify-storage" }
